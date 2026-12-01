@@ -11,8 +11,11 @@ site/index.html 한 장으로 만든다. 데이터는 HTML 안에 JSON으로 박
     - 인수위험 물건은 붉은 배경으로 표시 (판정 기준은 onbid_telegram.load_section 과 같다)
     - 경매 인수위험·비고 칸은 onbid_telegram.risk_notes (권리확인 라벨·인수위험·인수보증금·경고).
       미검증·미조회 물건은 주황 글씨
+    - 물건명을 누르면 물건별 상세 페이지(site/items/*.html)로 간다. 빌드할 때 같이 만든다.
+      상세 페이지: 기본 정보·가격·권리관계·임대차·필요월세 + 우측 외부 링크(지도·로드뷰·네이버부동산·
+      토지이음·정부24 건축물대장·인터넷등기소·원본). 파라미터를 못 받는 사이트는 복사할 주소를 같이 보여준다.
     - 물건명 옆 '🗺 지도': 카카오맵 주소 검색 (onbid_telegram.map_link, 주소를 못 뽑으면 생략)
-    - 물건명에 링크: 공매는 온비드 물건 상세, 경매는 법원경매 경매사건검색 화면
+    - 물건명 옆 '원본↗': 공매는 온비드 물건 상세, 경매는 법원경매 경매사건검색 화면
       (법원경매는 물건별 고정 주소가 없다. onbid_telegram.COURT_CASE_SEARCH_URL 참고.
        대신 사건번호 옆 '번호 복사' 버튼으로 검색창에 넣을 일련번호를 복사한다)
 
@@ -22,13 +25,18 @@ site/index.html 한 장으로 만든다. 데이터는 HTML 안에 JSON으로 박
     python build_site.py 2026-10-11      특정 날짜
 """
 
+import hashlib
 import json
+import re
 import sys
+from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
 
 from onbid_telegram import (
+    COURT_CASE_SEARCH_URL,
     OUT_DIR,
     SECTIONS,
     STAMP_RE,
@@ -39,6 +47,7 @@ from onbid_telegram import (
     is_missing,
     item_link,
     latest_stamp,
+    map_address,
     map_link,
     load_section,
     is_unverified,
@@ -52,6 +61,7 @@ except (AttributeError, ValueError):
     pass
 
 SITE_DIR = Path(__file__).parent / "site"
+ITEMS_DIR = SITE_DIR / "items"      # 물건별 상세 페이지. 빌드마다 지우고 새로 만든다
 
 
 def num(v):
@@ -98,6 +108,7 @@ def to_record(row):
         "src": source,
         "name": short_name(row),
         "full": str(row.get("물건명") or ""),
+        "page": f"items/{row['_page']}.html",
         "link": item_link(row),
         "map": map_link(row),
         "case": case,
@@ -127,18 +138,317 @@ def to_record(row):
     }
 
 
+def page_id(row, used):
+    """상세 페이지 파일 이름. 같은 물건은 날이 바뀌어도 같은 이름이 되도록 출처+물건관리번호로 만든다.
+
+    경매 물건관리번호('서울중앙지방법원 2025타경103509-1')는 한글이 섞여 해시를 쓴다.
+    """
+    key = f"{row['출처']}|{row.get('물건관리번호') or row.get('물건명')}"
+    base = ("court-" if row["출처"] == "경매" else "onbid-") + hashlib.sha1(key.encode()).hexdigest()[:12]
+    pid, n = base, 2
+    while pid in used:      # 같은 날 같은 번호가 두 번 나오는 경우 (회차 중복 등)
+        pid, n = f"{base}-{n}", n + 1
+    used.add(pid)
+    return pid
+
+
 def build_data(stamp):
+    """(목록 페이지용 데이터, [(상세 페이지 id, 섹션 제목, 원본 행)]) 를 만든다."""
     data = {"stamp": stamp, "sections": []}
+    details, used = [], set()
     for slug, title, rank_col, _ in SECTIONS:
         df = load_section(slug, stamp)
-        records = [] if df.empty else [to_record(r) for _, r in df.iterrows()]
+        records = []
+        for _, r in ([] if df.empty else df.iterrows()):
+            r = r.copy()
+            r["_page"] = page_id(r, used)
+            records.append(to_record(r))
+            details.append((r["_page"], title, r))
         data["sections"].append({
             "slug": slug,
             "title": title,
             "rankKey": "flRent" if rank_col.startswith("1층환산") else "pyRent",
             "items": records,
         })
-    return data
+    return data, details
+
+
+# ---------------------------------------------------------------------------
+# 물건 상세 페이지
+# ---------------------------------------------------------------------------
+
+PYEONG = 3.305785   # ㎡ / 평
+
+# 외부 사이트 (2026-12 확인)
+#   - 카카오맵: /link/search/검색어 는 카카오 공식 URL 스킴. 이 프로젝트가 텔레그램에서도 쓴다.
+#   - 로드뷰: /link/roadview/위도,경도 는 좌표가 있어야 하는데 좌표를 구하려면 API 키가 필요하다.
+#     그래서 주소 검색 지도로 보내고, 지도에서 로드뷰 버튼을 누르게 한다.
+#   - 토지이음: 토지이용계획 열람 화면(luLandDet.jsp)에 pnu 를 붙여 보낸다. 화면이 스크립트로 그려져
+#     자동 조회되는지 서버 쪽에서는 확인하지 못했다. 조회가 안 되더라도 같은 화면에 주소 검색창이 있으므로
+#     복사한 주소로 바로 찾을 수 있다.
+#   - 네이버부동산: 검색어를 받는 주소를 확인하지 못해 메인으로 보내고 지역명을 복사하게 한다.
+#   - 건축물대장(정부24)·등기부등본(인터넷등기소): 로그인·주소 검색을 거쳐야 해서 파라미터로 넘길 수 없다.
+#     서비스 화면으로 보내고 주소를 복사하게 한다.
+KAKAO_SEARCH = "https://map.kakao.com/link/search/"
+EUM_LAND_URL = "https://www.eum.go.kr/web/ar/lu/luLandDet.jsp?mode=search&isNoScr=script&pnu="
+EUM_MAIN = "https://www.eum.go.kr/web/ar/lu/luLandDet.jsp"
+NAVER_LAND_MAIN = "https://new.land.naver.com/"
+GOV24_BLDG_URL = "https://www.gov.kr/mw/AA020InfoCappView.do?HighCtgCD=A01010001&CappBizCD=15000000098"
+IROS_URL = "https://www.iros.go.kr/"
+
+# 온비드 임대차정보·등기현황의 '(임**)', '((주)****)' 같은 가린 이름 칸. 가려져 있어도 페이지에는 싣지 않는다.
+MASKED_NAME_RE = re.compile(r"\((?:[^()]|\([^()]*\))*\*(?:[^()]|\([^()]*\))*\)")
+
+
+def text(v):
+    return "" if is_missing(v) else str(v).strip()
+
+
+def fmt_won(v):
+    """원 → '2억 4,600만원' 처럼 정확한 금액."""
+    if is_missing(v):
+        return "-"
+    try:
+        v = int(round(float(v)))
+    except (TypeError, ValueError):
+        return str(v)
+    eok, man = divmod(v // 10_000, 10_000)
+    parts = ([f"{eok:,}억"] if eok else []) + ([f"{man:,}만"] if man else [])
+    return " ".join(parts) + "원" if parts else f"{v:,}원"
+
+
+def fmt_area(sqm):
+    """㎡ → '78.93㎡ (23.9평)'."""
+    if is_missing(sqm):
+        return "-"
+    try:
+        sqm = float(sqm)
+    except (TypeError, ValueError):
+        return str(sqm)
+    return f"{sqm:,.2f}㎡ ({sqm / PYEONG:,.1f}평)"
+
+
+def fmt_dt(v):
+    """'202611111700' → '2026-11-11 17:00', '20261124' → '2026-11-24'."""
+    d = "".join(c for c in text(v) if c.isdigit())
+    if len(d) < 8:
+        return text(v) or "-"
+    out = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    if len(d) >= 12 and d[8:12] != "0000":
+        out += f" {d[8:10]}:{d[10:12]}"
+    return out
+
+
+def unmask(v):
+    """가린 이름 칸을 빼고, ' | ' 로 나뉜 항목 목록으로 돌려준다."""
+    return [re.sub(r"\s+", " ", MASKED_NAME_RE.sub("", p)).strip() for p in text(v).split(" | ") if p.strip()]
+
+
+def detail_rows(row):
+    """상세 페이지 본문: [(제목, [(항목, 값 HTML)])]."""
+    court = row["출처"] == "경매"
+    h = escape
+
+    basic = []
+    if court:
+        court_nm, head, no, ser = court_case(row)
+        basic.append(("사건번호", h(f"{court_nm} {head}{no}") + (f" (물건번호 {ser})" if ser else "")))
+        if text(row.get("담당계")):
+            basic.append(("담당계", h(text(row.get("담당계")))))
+    else:
+        basic.append(("물건관리번호", h(text(row.get("물건관리번호")))))
+    basic += [
+        ("소재지", h(text(row.get("물건명")))),
+        ("용도", h(text(row.get("용도")) or "-")),
+        ("층", h(fmt_floor(row))),
+    ]
+    excl = row.get("전유면적") if not court else row.get("건물면적")
+    basic.append(("전유면적" if not court else "건물(전유)면적", h(fmt_area(excl))))
+    basic.append(("토지면적", h(fmt_area(row.get("토지면적")))))
+    if text(row.get("면적상세")):
+        basic.append(("면적 상세", h(text(row.get("면적상세")))))
+    if text(row.get("지분여부")) == "Y":
+        basic.append(("지분", '<span class="warn">지분 매각</span>'))
+
+    price = [("감정가", h(fmt_won(row.get("감정가"))))]
+    appraisal = row.get("감정가")
+    if court:
+        low = row.get("최저매각가")
+        pct = row.get("최저가율(%)")
+        if is_missing(pct) and not is_missing(low) and not is_missing(appraisal) and float(appraisal):
+            pct = float(low) / float(appraisal) * 100
+        pct_txt = "" if is_missing(pct) else f' <span class="pct">감정가의 {float(pct):.0f}%</span>'
+        price.append(("최저매각가", h(fmt_won(low)) + pct_txt))
+    else:
+        bid = row.get("가정낙찰가")
+        pct_txt = ""
+        if not is_missing(bid) and not is_missing(appraisal) and float(appraisal):
+            pct_txt = f' <span class="pct">감정가의 {float(bid) / float(appraisal) * 100:.0f}%</span>'
+        price.append(("가정낙찰가", h(fmt_won(bid)) + pct_txt +
+                      '<div class="hint">최저입찰가는 수집하지 않습니다. 온비드 원본에서 확인하세요.</div>'))
+    failed = row.get("유찰횟수")
+    failed = 0 if is_missing(failed) else int(float(failed))
+    price.append(("유찰횟수", f'<span class="{"warn" if failed >= 3 else ""}">{failed}회</span>'))
+    if court:
+        price.append(("매각기일", h(fmt_dt(row.get("매각기일")))))
+        if text(row.get("매각장소")):
+            price.append(("매각장소", h(text(row.get("매각장소")))))
+    else:
+        price.append(("입찰기간", h(f"{fmt_dt(row.get('입찰시작'))} ~ {fmt_dt(row.get('입찰마감'))}")))
+    if text(row.get("상태")):
+        price.append(("진행상태", h(text(row.get("상태")))))
+
+    rights = []
+    risk = text(row.get("인수위험"))
+    risk_html = f'<span class="risk">{h(risk)}</span>' if risk else "없음"
+    if court:
+        check = text(row.get("권리확인"))
+        label = {"명세서": "매각물건명세서 확인", "미검증": "미검증 (명세서 작성 전, 현황조사서만 확인)",
+                 "미조회": "미조회 (권리분석 TOP 20 밖)"}.get(check, check or "권리분석 전")
+        rights.append(("권리확인", f'<span class="{"warn" if check in ("미검증", "미조회") else ""}">{h(label)}</span>'))
+        if check in ("미검증", "미조회", ""):
+            risk_html = f'<span class="risk">{h(risk)}</span>' if risk else '<span class="warn">판단 안 됨</span>'
+    rights.append(("인수위험", risk_html))
+    deposit = row.get("인수보증금")
+    rights.append(("인수보증금", h(fmt_won(deposit)) if not is_missing(deposit) and float(deposit) > 0
+                   else ("-" if is_missing(deposit) else "0원")))
+    if court and not is_missing(row.get("선순위임차인수")):
+        rights.append(("선순위 임차인", f"{int(float(row.get('선순위임차인수')))}명"))
+    if text(row.get("등기최선순위일자")):
+        rights.append(("최선순위 설정일", h(fmt_dt(row.get("등기최선순위일자")))))
+    if not court and text(row.get("등기권리종류")):
+        rights.append(("등기 권리", h(text(row.get("등기권리종류")))))
+    if not court and text(row.get("등기현황")):
+        rights.append(("등기 현황", "<br>".join(h(p) for p in unmask(row.get("등기현황")))))
+    warn_txt = " ".join(t for t in text(row.get("경고")).split() if t not in ("⚠", "🔴") and "유찰" not in t)
+    if warn_txt:
+        rights.append(("경고", f'<span class="warn">{h(warn_txt)}</span>'))
+    if text(row.get("명도책임")):
+        rights.append(("명도책임", h(text(row.get("명도책임")))))
+    if text(row.get("배분요구종기")):
+        rights.append(("배당(배분)요구종기", h(text(row.get("배분요구종기")))))
+    if court and text(row.get("명세서작성일")):
+        rights.append(("명세서 작성일", h(fmt_dt(row.get("명세서작성일")))))
+    if court and text(row.get("물건비고")):
+        rights.append(("물건비고", h(text(row.get("물건비고"))).replace("\r\n", "<br>").replace("\n", "<br>")))
+
+    lease = []
+    if court:
+        lease.append(("임대차", '<span class="hint">경매는 임차인 보증금·차임을 수집하지 않습니다. '
+                               '법원경매 원본의 매각물건명세서·현황조사서에서 확인하세요.</span>'))
+    else:
+        items = unmask(row.get("임대차정보"))
+        lease.append(("임대차 내역", "<br>".join(h(p) for p in items) if items else "없음"))
+        lease.append(("보증금 (대표)", h(fmt_won(row.get("보증금액")))))
+        lease.append(("차임 (대표)", h(fmt_won(row.get("차임")))))
+        if text(row.get("전입일자")):
+            lease.append(("전입일자", h(fmt_dt(row.get("전입일자")))))
+        if text(row.get("확정일자")):
+            lease.append(("확정일자", h(fmt_dt(row.get("확정일자")))))
+
+    rent = [
+        ("필요월세", h(fmt_man(row.get("필요월세")))),
+        ("평당 필요월세", h(fmt_man(row.get("평당필요월세")))),
+    ]
+    if not is_missing(row.get("1층환산 평당필요월세")):
+        coef = row.get("층별계수")
+        coef_txt = "" if is_missing(coef) else f' <span class="hint-in">(층별계수 {float(coef):g})</span>'
+        rent.append(("1층환산 평당", f"<strong>{h(fmt_man(row.get('1층환산 평당필요월세')))}</strong>{coef_txt}"))
+    if court:
+        rent.append(("계산 기준가", h(fmt_won(row.get("가정낙찰가"))) +
+                     ' <span class="hint-in">(최저가×1.05 와 감정가×70% 중 큰 값)</span>'))
+    else:
+        if not is_missing(row.get("실제수익률(%)")):
+            rent.append(("실제수익률", f"{float(row.get('실제수익률(%)')):.2f}%"))
+        if text(row.get("판정")):
+            rent.append(("판정", h(text(row.get("판정")))))
+
+    return [("기본 정보", basic), ("가격·일정", price), ("권리관계", rights),
+            ("임대차", lease), ("수익성 (필요월세)", rent)]
+
+
+def detail_links(row):
+    """우측 외부 링크: [(이름, 주소, 설명, 복사할 문자열)]."""
+    court = row["출처"] == "경매"
+    full = text(row.get("물건명"))
+    addr = map_address(row) or full          # 지번·도로명 주소. 못 뽑으면 물건명 전체
+    region = " ".join(text(row.get(c)) for c in ("시군구", "읍면동") if text(row.get(c)))
+    pnu = "".join(c for c in text(row.get("PNU")) if c.isdigit())
+
+    links = [
+        ("카카오맵", KAKAO_SEARCH + quote(addr), "주소 검색 결과로 이동", ""),
+        ("로드뷰", KAKAO_SEARCH + quote(addr),
+         "좌표 없이는 로드뷰로 바로 열 수 없어 지도 검색으로 갑니다. 지도 오른쪽 위 '로드뷰'를 누르세요.", ""),
+        ("네이버부동산", NAVER_LAND_MAIN, "검색 파라미터 미지원 → 메인에서 지역명을 붙여 넣으세요.", region or addr),
+    ]
+    if len(pnu) == 19:
+        links.append(("토지이용계획 (토지이음)", EUM_LAND_URL + pnu,
+                      "필지번호(PNU)로 조회. 자동 조회가 안 되면 화면의 주소 검색에 붙여 넣으세요.", addr))
+    else:
+        links.append(("토지이용계획 (토지이음)", EUM_MAIN, "주소 검색에 붙여 넣으세요.", addr))
+    links += [
+        ("건축물대장 (정부24)", GOV24_BLDG_URL, "로그인 후 주소 검색에 붙여 넣으세요.", full),
+        ("등기부등본 (인터넷등기소)", IROS_URL, "부동산 등기열람·발급 → 주소 검색에 붙여 넣으세요.", full),
+    ]
+    if court:
+        court_nm, head, no, ser = court_case(row)
+        links.append(("법원경매 원본", COURT_CASE_SEARCH_URL,
+                      f"물건별 주소가 없어 경매사건검색으로 갑니다. 법원 '{court_nm}', 연도 {head[:4]} 선택 후 "
+                      f"사건번호를 붙여 넣으세요 (물건번호 {ser}).", no))
+    else:
+        link = text(row.get("온비드링크"))
+        if link.startswith("http"):
+            links.append(("온비드 원본", link, "온비드 물건 상세", ""))
+        else:
+            links.append(("온비드 원본", "https://www.onbid.co.kr/", "상세 주소가 없어 메인으로 갑니다. 물건관리번호로 검색하세요.",
+                          text(row.get("물건관리번호"))))
+    return links
+
+
+def render_detail(pid, section_title, row, stamp):
+    court = row["출처"] == "경매"
+    h = escape
+    flags = []
+    if bool(row.get("_위험")):
+        flags.append('<span class="flag f-risk">인수위험</span>')
+    if court and is_unverified(row):
+        flags.append(f'<span class="flag f-warn">{h(text(row.get("권리확인")))}</span>')
+    if text(row.get("신규")) == "Y":
+        flags.append('<span class="flag f-new">NEW</span>')
+
+    sections = "".join(
+        f'<section class="card"><h2>{h(title)}</h2><dl>' +
+        "".join(f"<dt>{h(k)}</dt><dd>{v}</dd>" for k, v in rows) +
+        "</dl></section>"
+        for title, rows in detail_rows(row)
+    )
+    links = "".join(
+        f'<li><a href="{h(url, quote=True)}" target="_blank" rel="noopener">{h(name)} ↗</a>'
+        f'<p>{h(note)}</p>' +
+        (f'<div class="cp"><code>{h(copy)}</code><button type="button" class="copy" data-copy="{h(copy, quote=True)}">복사</button></div>'
+         if copy else "") +
+        "</li>"
+        for name, url, note, copy in detail_links(row)
+    )
+    return (DETAIL_TEMPLATE
+            .replace("__TITLE__", h(short_name(row)))
+            .replace("__SRC__", h(row["출처"]))
+            .replace("__SECTION__", h(section_title))
+            .replace("__FULL__", h(text(row.get("물건명"))))
+            .replace("__FLAGS__", "".join(flags))
+            .replace("__SECTIONS__", sections)
+            .replace("__LINKS__", links)
+            .replace("__STAMP__", h(stamp)))
+
+
+def write_details(details, stamp):
+    # 지난 빌드의 상세 페이지(이미 내려간 물건)를 남기지 않는다. 폴더째 지우면 Windows·OneDrive 에서
+    # 폴더가 잡혀 있을 때 실패하므로 파일만 지운다.
+    ITEMS_DIR.mkdir(parents=True, exist_ok=True)
+    for old in ITEMS_DIR.glob("*.html"):
+        old.unlink()
+    for pid, section_title, row in details:
+        (ITEMS_DIR / f"{pid}.html").write_text(render_detail(pid, section_title, row, stamp), encoding="utf-8")
 
 
 def item_count(data):
@@ -150,7 +460,7 @@ def main():
     if not stamp:
         sys.exit("data/ 에 수집 결과 CSV가 없습니다.")
 
-    data = build_data(stamp)
+    data, details = build_data(stamp)
     note = ""
     # 날짜를 지정하지 않았는데 최신 날짜 수집이 통째로 비었으면(온비드 0건 + 경매 수집 실패 등)
     # 빈 페이지 대신 물건이 있는 가장 최근 날짜를 보여 주고, 그 사실을 머리말에 적는다.
@@ -159,11 +469,11 @@ def main():
         for prev in stamps:
             if prev >= stamp:
                 continue
-            prev_data = build_data(prev)
+            prev_data, prev_details = build_data(prev)
             if item_count(prev_data):
                 print(f"! {stamp} 수집 결과가 0건이라 {prev} 데이터로 페이지를 만듭니다.")
                 note = f" · ⚠ {stamp} 수집 결과가 없어 {prev} 데이터를 표시합니다"
-                stamp, data = prev, prev_data
+                stamp, data, details = prev, prev_data, prev_details
                 break
 
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
@@ -171,12 +481,13 @@ def main():
 
     SITE_DIR.mkdir(exist_ok=True)
     (SITE_DIR / "index.html").write_text(html, encoding="utf-8")
+    write_details(details, stamp)
     (SITE_DIR / ".nojekyll").write_text("", encoding="utf-8")
     # 검색엔진 노출 방지. 프로젝트 페이지(사용자.github.io/저장소/)는 도메인 루트가 아니라
     # robots.txt 가 무시되므로, HTML 의 noindex 메타 태그가 실제로 막는 역할을 한다.
     (SITE_DIR / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
     counts = ", ".join(f"{s['title']} {len(s['items'])}건" for s in data["sections"])
-    print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts})")
+    print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개")
 
 
 TEMPLATE = r"""<!doctype html>
@@ -339,9 +650,8 @@ function cell(c, it) {
   const k = `<span class="k">${esc(c.label)}</span>`;
   switch (c.key) {
     case "name": {
-      const title = it.link
-        ? `<a href="${esc(it.link)}" target="_blank" rel="noopener">${esc(it.name)}</a>`
-        : esc(it.name);
+      const title = `<a href="${esc(it.page)}">${esc(it.name)}</a>` +
+        (it.link ? `<a class="map" href="${esc(it.link)}" target="_blank" rel="noopener">원본↗</a>` : "");
       return `<td class="name"><span class="badge b-${esc(it.src)}">${esc(it.src)}</span>${title}` +
         (it.new ? `<span class="new">NEW</span>` : "") +
         (it.map ? `<a class="map" href="${esc(it.map)}" target="_blank" rel="noopener">🗺 지도</a>` : "") +
@@ -435,6 +745,101 @@ $("body").addEventListener("click", (e) => {
 });
 
 setTab(0);
+</script>
+</body>
+</html>
+"""
+
+
+DETAIL_TEMPLATE = r"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>__TITLE__ · 경매·공매 물건</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+  --accent: #2557d6; --risk-bg: #fdecec; --risk-text: #b42318; --new: #0e7a3e; --warn: #b45309;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151b; --panel: #1b1f27; --text: #e6e8ec; --muted: #9aa3b2; --line: #2c323d;
+    --accent: #7fa2ff; --risk-bg: #3a1d1f; --risk-text: #ff9b94; --new: #5ad08e; --warn: #f0b252;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif; }
+.page { max-width: 1200px; margin: 0 auto; padding: 16px; }
+.back { color: var(--accent); text-decoration: none; font-size: 13px; }
+h1 { font-size: 22px; margin: 8px 0 2px; }
+.full { color: var(--muted); margin: 0 0 6px; }
+.meta { color: var(--muted); font-size: 12px; }
+.badge, .flag { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px;
+  border: 1px solid currentColor; margin-right: 4px; vertical-align: 2px; }
+.b-공매 { color: #6d4bd1; } .b-경매 { color: #0b7c86; }
+.f-risk { color: var(--risk-text); background: var(--risk-bg); }
+.f-warn { color: var(--warn); } .f-new { color: var(--new); }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; margin-top: 16px; align-items: start; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+.card h2 { font-size: 15px; margin: 0 0 8px; }
+dl { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 6px 12px; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.pct { display: inline-block; margin-left: 6px; font-weight: 700; color: var(--accent); }
+.risk { color: var(--risk-text); font-weight: 700; }
+.warn { color: var(--warn); font-weight: 700; }
+.hint { color: var(--muted); font-size: 12px; }
+.hint-in { color: var(--muted); font-size: 12px; }
+aside { position: sticky; top: 12px; }
+aside ul { list-style: none; margin: 0; padding: 0; }
+aside li { padding: 10px 0; border-top: 1px solid var(--line); }
+aside li:first-child { border-top: 0; padding-top: 0; }
+aside a { color: var(--accent); font-weight: 600; text-decoration: none; }
+aside a:hover { text-decoration: underline; }
+aside p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.cp { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+.cp code { flex: 1; min-width: 0; font-size: 12px; padding: 3px 6px; border-radius: 4px; background: var(--bg);
+  border: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.copy { font: inherit; font-size: 12px; padding: 2px 8px; cursor: pointer; color: var(--text);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  aside { position: static; }
+  dl { grid-template-columns: 110px minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <a class="back" href="../index.html" id="back">← 목록으로</a>
+  <h1><span class="badge b-__SRC__">__SRC__</span>__TITLE__ __FLAGS__</h1>
+  <p class="full">__FULL__</p>
+  <div class="meta">__SECTION__ · 수집일 __STAMP__</div>
+  <div class="layout">
+    <main>__SECTIONS__</main>
+    <aside class="card"><h2>외부 링크</h2><ul>__LINKS__</ul></aside>
+  </div>
+</div>
+<script>
+// 목록에서 들어왔으면 뒤로 가기로 돌아가 탭·필터·정렬을 유지한다.
+document.getElementById("back").addEventListener("click", (e) => {
+  try {
+    if (document.referrer && new URL(document.referrer).origin === location.origin && history.length > 1) {
+      e.preventDefault();
+      history.back();
+    }
+  } catch (_) {}
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest(".copy");
+  if (!b) return;
+  const done = () => { b.textContent = "복사됨"; setTimeout(() => { b.textContent = "복사"; }, 1500); };
+  if (navigator.clipboard) navigator.clipboard.writeText(b.dataset.copy).then(done, () => prompt("복사", b.dataset.copy));
+  else prompt("복사", b.dataset.copy);
+});
 </script>
 </body>
 </html>
