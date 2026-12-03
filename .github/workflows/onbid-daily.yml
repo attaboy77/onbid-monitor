@@ -18,7 +18,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: 저장소 체크아웃
         uses: actions/checkout@v4
@@ -41,12 +41,14 @@ jobs:
 
       - name: 1-2) 법원경매 수집 (court_collect.py)
         # 법원경매 사이트가 해외 IP를 막거나 구조가 바뀌어도 온비드 쪽은 계속 돌도록 한다.
+        # 새 물건의 상세(대지권·명세서 요약)를 data/court_detail_cache.json 에 쌓는다 (하루 최대 150건).
         # 실패하면 그날 텔레그램에는 공매만 나간다.
         continue-on-error: true
         run: python court_collect.py
 
       - name: 1-3) 법원경매 권리분석 (court_rights.py)
-        # TOP 20 의 매각물건명세서로 인수위험을 판정해 court CSV 에 덮어쓴다.
+        # TOP 20 은 날마다, 나머지는 물건 상세 캐시로 매각물건명세서를 읽어 인수위험을 판정해 court CSV 에 덮어쓴다.
+        # 명세서 PDF 를 처음 읽는 TOP 밖 물건은 하루 80건까지 (첫 실행 뒤로는 하루 10~30건).
         # 실패해도 court CSV 는 수집 결과 그대로 남고, 텔레그램·사이트는 예전 물건비고 방식으로 판정한다.
         # 이름 검사에 걸려 저장을 막은 경우는 아래 '이름 검사' 단계가 실행을 실패시킨다.
         continue-on-error: true

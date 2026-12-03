@@ -16,7 +16,7 @@
     - 인수위험: 공매는 '인수위험' 컬럼(선순위임차인 인수), 경매도 court_rights.py 가 채운 '인수위험'
       컬럼이 비어 있지 않으면 제외한다. 그 컬럼이 없는 옛 경매 CSV(권리분석 전)는 물건비고에서 뽑은
       '경고' 중 INHERIT_RISK_WORDS 에 해당하는 단어가 있으면 제외한다.
-    - 경매 권리확인이 미검증(명세서 작성 전, 현황조사서만 봄)·미조회(권리분석 TOP 20 밖)인 물건은
+    - 경매 권리확인이 미검증(명세서 작성 전, 현황조사서만 봄)·미조회(명세서 작성 전이거나 아직 조회 안 함)인 물건은
       TOP 에 넣되 그 라벨을 붙인다.
     - 신규 물건은 🆕, 유찰 3회 이상은 ⚠ 로 표시한다.
 
@@ -144,7 +144,18 @@ def load_section(slug, stamp):
 
     if not frames:
         return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
+    df = pd.concat(frames, ignore_index=True)
+    # 인수위험을 성격별로 나눈 표시 (risk_flags). _위험 은 둘 중 하나라도 있는 것으로 예전과 같다.
+    # 인수위험 컬럼이 없는 옛 경매 CSV 는 위에서 경고 단어로 _위험 을 정했으므로 그 단어로 나눈다.
+    source = df["인수위험"] if "인수위험" in df.columns else pd.Series("", index=df.index)
+    legacy = df["_위험"] & source.fillna("").eq("")
+    warns = df["경고"] if "경고" in df.columns else pd.Series("", index=df.index)
+    source = source.where(~legacy, warns.fillna("").map(
+        lambda w: "물건비고: " + " ".join(k for k in INHERIT_RISK_WORDS if k in w)))
+    flags = source.map(risk_flags)
+    df["_위험임차인"] = flags.map(lambda f: f[0]).astype(bool) & df["_위험"].astype(bool)
+    df["_위험권리"] = flags.map(lambda f: f[1]).astype(bool) & df["_위험"].astype(bool)
+    return df
 
 
 # ---------------------------------------------------------------------------
@@ -259,27 +270,98 @@ def court_case(row):
 # court_rights.py 의 권리확인 값 중 TOP 에 라벨로 붙일 것 (court_rights 가 이 모듈을 가져다 쓰므로 문자열로 둔다)
 UNVERIFIED_LABELS = ("미검증", "미조회")
 
+# 인수위험 분류. 성격이 달라 따로 보여 준다.
+#   임차인: 선순위 임차인의 보증금을 떠안을 수 있음 (금액으로 따질 수 있다)
+#   권리:   임차인 외에 매각으로 지워지지 않는 권리·토지 문제 (토지별도등기, 유치권, 법정지상권 등)
+#   미확인: 권리 조회 자체가 실패. 어느 쪽인지 모르므로 양쪽 모두에 해당하는 것으로 본다
+# 인수위험 컬럼의 문구(court_rights.RISK_LABELS, onbid_add_metrics)와 물건비고에서 뽑은 경고 단어를 나눈다.
+TENANT_RISK = {
+    "선순위임차인 인수", "주의(선순위임차인 배당요구)", "주의(최선순위 불명)", "주의(임차인 정보 불명)",
+    "주의(주거점유자)", "주의(현황조사 전입)", "선순위", "대항력",
+}
+RIGHTS_RISK = {
+    "인수권리 있음", "법정지상권", "주의(명세서 비고)", "유치권",
+    # 아래는 경고(물건비고)에만 나온다. 인수위험 판정에는 들어가지 않지만 권리 쪽 주의 사항이다
+    "토지별도등기", "대지권미등기", "대지권없음", "건물만", "토지만", "분묘",
+}
+UNKNOWN_RISK = "권리 미확인(조회 실패)"
 
-def risk_notes(row):
-    """경매 권리 메모. 권리확인 라벨 · 인수위험 · 인수보증금 · 경고(유찰 표시 제외).
 
-    권리분석(court_rights.py) 결과가 있으면 경고의 선순위·대항력 같은 단어는 인수위험이 대신하므로 뺀다.
+def risk_parts(row):
+    """인수위험·경고를 성격별로 나눈다. {'tenant': [...], 'rights': [...], 'other': [...]}
+
+    tenant·rights 중 인수위험 컬럼에서 온 것만 TOP 제외 대상이다 (_위험임차인·_위험권리).
+    경고에서만 나온 권리 단어(토지별도등기 등)는 rights 에 넣되 제외하지는 않는다 (예전과 같다).
     """
-    notes, skip = [], ()
+    parts = {"tenant": [], "rights": [], "other": []}
+
+    def add(kind, text):
+        if text and text not in parts[kind]:
+            parts[kind].append(text)
+
+    def classify(token):
+        if token == UNKNOWN_RISK:
+            return "other"
+        if token in TENANT_RISK:
+            return "tenant"
+        if token in RIGHTS_RISK:
+            return "rights"
+        return "other"
+
     check = row.get("권리확인")
-    if not is_missing(check):
-        if check in UNVERIFIED_LABELS:
-            notes.append(str(check))
-        risk = row.get("인수위험")
-        if not is_missing(risk):
-            notes.append(str(risk))
-        deposit = row.get("인수보증금")
-        if not is_missing(deposit) and float(deposit) > 0:
-            notes.append(f"인수보증금 {fmt_price(deposit)}")
-        skip = INHERIT_RISK_WORDS
+    if not is_missing(check) and check in UNVERIFIED_LABELS:
+        add("other", str(check))
+    risk = row.get("인수위험")
+    if not is_missing(risk):
+        for token in str(risk).split(" / "):
+            token = token.strip()
+            if token.startswith("물건비고:"):     # 권리분석 전 판정: '물건비고: 유치권 대항력'
+                for word in token.split(":", 1)[1].split():
+                    add(classify(word), word)
+            else:
+                add(classify(token), token)
+    deposit = row.get("인수보증금")
+    if not is_missing(deposit) and float(deposit) > 0:
+        add("tenant", f"인수보증금 {fmt_price(deposit)}")
     w = row.get("경고")
     if not is_missing(w):
-        notes += [t for t in w.split() if "유찰" not in t and t not in ("⚠", "🔴") and t not in skip]
+        for t in str(w).split():
+            if "유찰" in t or t in ("⚠", "🔴"):
+                continue
+            kind = classify(t)
+            # 명세서로 판정한 물건은 경고의 선순위·대항력(물건비고 원문 단어)을 인수위험이 대신한다
+            if kind == "tenant" and not is_missing(check):
+                continue
+            add(kind, t)
+    return parts
+
+
+def risk_flags(risk):
+    """인수위험 컬럼 값 → (임차인 위험, 권리 위험). 조회 실패는 둘 다."""
+    if is_missing(risk):
+        return False, False
+    tokens = []
+    for token in str(risk).split(" / "):
+        token = token.strip()
+        tokens += token.split(":", 1)[1].split() if token.startswith("물건비고:") else [token]
+    if UNKNOWN_RISK in tokens:
+        return True, True
+    tenant = any(t in TENANT_RISK for t in tokens)
+    rights = any(t in RIGHTS_RISK for t in tokens)
+    if not tenant and not rights:      # 모르는 문구는 안전한 쪽(제외)으로 권리에 넣는다
+        rights = True
+    return tenant, rights
+
+
+def risk_notes(row):
+    """권리 메모 한 줄. '임차인: … · 권리: … · 미조회 위반건축물' 처럼 성격별로 나눠 붙인다."""
+    p = risk_parts(row)
+    notes = []
+    if p["tenant"]:
+        notes.append("임차인: " + ", ".join(p["tenant"]))
+    if p["rights"]:
+        notes.append("권리: " + ", ".join(p["rights"]))
+    notes += p["other"]
     return " · ".join(notes)
 
 
@@ -380,17 +462,21 @@ def build_message(stamp, expected=None):
         new_n = int((df.get("신규", pd.Series(dtype=str)).fillna("") == "Y").sum())
         safe = df[~df["_위험"]].sort_values(rank_col, na_position="last")
         top = safe.head(TOP_N)
+        tenant_n, rights_n = int(df["_위험임차인"].sum()), int(df["_위험권리"].sum())
+        both_n = int((df["_위험임차인"] & df["_위험권리"]).sum())
 
         parts.append(
             f"\n<b>{title} TOP {len(top)}</b> ({rank_label} 필요월세 낮은 순, 인수위험 제외)\n"
-            f"공매 {counts.get('공매', 0)} · 경매 {counts.get('경매', 0)} · 신규 {new_n}건"
+            f"공매 {counts.get('공매', 0)} · 경매 {counts.get('경매', 0)} · 신규 {new_n}건\n"
+            f"제외: 임차인 인수 {tenant_n}건 · 기타 인수권리 {rights_n}건"
+            + (f" (둘 다 {both_n}건)" if both_n else "")
         )
         for rank, (_, row) in enumerate(top.iterrows(), 1):
             parts.append(format_item(rank, row, rank_label, rank_col))
             has_items = True
         if any(is_unverified(row) for _, row in top.iterrows()):
             parts.append("   <i>미검증: 매각물건명세서 작성 전이라 현황조사서 전입일만 확인 · "
-                         "미조회: 권리분석 대상(경매 TOP 20) 밖</i>")
+                         "미조회: 명세서 작성 전이거나 아직 조회 안 함</i>")
 
     if not has_items and issues:
         parts.append("\n오늘은 보낼 물건이 없습니다. 웹페이지는 물건이 있는 가장 최근 날짜를 보여 줍니다.")

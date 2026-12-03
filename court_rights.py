@@ -2,9 +2,14 @@
 법원경매 매각물건명세서 권리분석
 ================================
 
-court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv 에서
-상가·주택 각 TOP 20 (onbid_telegram 과 같은 정렬 기준) 의 매각물건명세서를 받아
-선순위 임차인을 뽑고, 온비드와 같은 컬럼명으로 인수위험을 판정해 같은 CSV 에 덮어쓴다.
+court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv 의 물건마다
+매각물건명세서의 점유자 표를 읽어 선순위 임차인을 뽑고, 온비드와 같은 컬럼명으로 인수위험을 판정해
+같은 CSV 에 덮어쓴다.
+
+    TOP 20 (onbid_telegram 과 같은 정렬 기준)   날마다 상세 JSON 을 새로 받아 판정한다 (명세서 재작성 반영)
+    그 밖의 물건                                 물건 상세 캐시(court_collect.fill_details)의 명세서 요약으로
+                                                 판정한다. 점유자 표가 캐시에 없으면 그때만 상세·PDF 를 받는다
+                                                 (한 번에 NON_TOP_PDF_MAX 건, 매각기일이 가까운 것부터)
 
 호출 구조 (2026-10 Playwright 캡처, 로그인 없이 requests 로 동작)
 ------------------------------------------------------------------
@@ -55,7 +60,8 @@ court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv �
     인수위험 = '주의(현황조사 전입)'. 인수보증금은 비워 둔다. 현황조사서는 사건 단위라
     다른 물건번호의 임차인도 섞여 있을 수 있다 (보수적인 쪽).
 
-TOP 20 밖 (권리확인 = 미조회)
+명세서를 아직 못 본 TOP 20 밖 물건 (권리확인 = 미조회)
+    명세서가 아직 없거나(매각기일 1주 전까지 작성된다), 상세 캐시가 없거나, 그날 PDF 조회 한도를 넘은 물건.
     예전처럼 물건비고에서 뽑은 경고에 선순위·대항력·유치권·법정지상권이 있으면 그 단어를 인수위험에 넣는다.
 
 조회 실패 (권리확인 = 조회실패)
@@ -65,6 +71,10 @@ TOP 20 밖 (권리확인 = 미조회)
 ----
     data/court_rights_cache.json   {"문서ID:작성일": {"점유자": [...], "v": 파서버전, "used": "YYYY-MM-DD"}}
     같은 문서·작성일·파서버전이면 PDF 를 다시 받지 않는다 (재작성되면 작성일이 바뀐다). 60일 넘게 안 쓴 항목은 지운다.
+    data/court_detail_cache.json   {"법원|사건번호|물건번호": {"area", "spec", "sale", "fetched", "used"}}
+    물건 상세 JSON 의 요약 (court_collect.fill_details 가 만들고, 여기서 TOP 20 을 새로 받으면 갱신한다).
+    spec 은 명세서 머리 항목이다. 자유 기재란(인수되는 권리·지상권·비고·최선순위 설정)은 사이트에 보여 주려고
+    원문을 남기되, 저장 전에 name_guard.mask_names_strict 로 이름을 가리고 validate_detail_cache 로 다시 본다.
 
 이름 검사
 ---------
@@ -72,7 +82,7 @@ TOP 20 밖 (권리확인 = 미조회)
     정해진 판정 문구)만 담고 있는지, name_guard 로 CSV 전체에 이름처럼 보이는 문자열이 없는지 본다.
     하나라도 걸리면 아무것도 쓰지 않고 exit 1 하며, GitHub Actions 에서는 커밋 직전의
     name_guard.py 단계가 이를 이어받아 실행을 실패시킨다.
-    상세 JSON 은 문서 ID·작성일을 알아야 해서 TOP 20 마다 매번 받는다.
+    상세 캐시도 쓰기 전에 validate_detail_cache 로 본다.
 
 실행
 ----
@@ -92,8 +102,10 @@ import pandas as pd
 import pdfplumber
 import requests
 
-from court_collect import HEADERS as COURT_HEADERS
-from name_guard import has_hangul, mark_blocked, report, scan_frame
+import html as html_lib
+
+from court_collect import HEADERS as COURT_HEADERS, land_right_area
+from name_guard import find_names_strict, has_hangul, mark_blocked, mask_names_strict, report, scan_frame
 from onbid_telegram import INHERIT_RISK_WORDS, SECTIONS, warn
 
 try:
@@ -106,6 +118,8 @@ OUT_DIR = Path(__file__).parent / "data"
 CACHE_PATH = OUT_DIR / "court_rights_cache.json"
 CACHE_KEEP_DAYS = 60
 TOP_N = 20
+DETAIL_CACHE_PATH = OUT_DIR / "court_detail_cache.json"
+NON_TOP_PDF_MAX = 80      # TOP 밖 물건에 대해 한 번에 새로 받을 명세서 PDF 수 (첫 실행 뒤로는 하루 10~30건)
 COURT_NAME_RE = re.compile(r"court_(commercial|residential)_(\d{4}-\d{2}-\d{2})\.csv")
 
 CA = "https://www.courtauction.go.kr/pgj"
@@ -406,6 +420,135 @@ def judge_survey(survey, senior_date):
 
 
 # ---------------------------------------------------------------------------
+# 물건 상세 캐시 (명세서 머리 항목 요약)
+# ---------------------------------------------------------------------------
+
+SPEC_TEXT_KEYS = ("최선순위", "인수권리", "지상권", "비고")
+SPEC_INT_KEYS = ("작성일", "최선순위일자", "배당요구종기")
+
+
+def item_key(row):
+    """상세 캐시 키 '법원|사건번호|물건번호'. 이름이 들어가지 않는다."""
+    return f"{str(row['법원']).strip()}|{str(row['사건번호']).strip()}|{int(row['물건번호'])}"
+
+
+def sale_of(row):
+    """매각기일 'YYYYMMDD' (CSV 에서 숫자로 읽혀도 같은 값)."""
+    digits = re.sub(r"\D", "", str(row.get("매각기일") or "").split(".")[0])
+    return digits[:8]
+
+
+def free_text(value):
+    """자유 기재란 → 이름을 가린 한 덩어리 글. '해당사항 없음' 같은 빈 표기는 ''."""
+    text = str(value or "")
+    for _ in range(2):          # '&amp;quot;' 처럼 두 번 이스케이프된 칸이 있다
+        text = html_lib.unescape(text)
+    text = re.sub(r"[ \t\u3000]+", " ", text).strip()
+    return mask_names_strict(text) if has_content(text) else ""
+
+
+def spec_summary(detail):
+    """상세 응답 → 명세서 머리 항목. 문서 ID·작성일이 비어 있으면 명세서가 아직 없는 것."""
+    info = detail.get("dspslGdsDxdyInfo") or {}
+    senior = parse_dates(info.get("tprtyRnkHypthcStngDts"))
+    deadlines = [ymd(d.get("dstrtDemnLstprdYmd")) for d in detail.get("dstrtDemnInfo") or []]
+    return {
+        "문서": str(info.get("dspslGdsSpcfcEcdocId") or ""),
+        "작성일": ymd(info.get("gdsSpcfcWrtYmd")),
+        "최선순위일자": max(senior) if senior else None,
+        "최선순위": free_text(info.get("tprtyRnkHypthcStngDts")),
+        "배당요구종기": min(filter(None, deadlines), default=None),
+        "인수권리": free_text(info.get("ndstrcRghCtt")),
+        "지상권": free_text(info.get("sprfcExstcDts")),
+        "비고": free_text(info.get("gdsSpcfcRmk")),
+    }
+
+
+def spec_key(spec):
+    """권리분석 캐시 키 '문서ID:작성일'. 명세서가 없으면 None."""
+    if spec and spec.get("문서") and spec.get("작성일"):
+        return f"{spec['문서']}:{spec['작성일']}"
+    return None
+
+
+def detail_entry(detail, sale, today):
+    return {"area": land_right_area(detail), "spec": spec_summary(detail), "sale": sale,
+            "fetched": today, "used": today}
+
+
+def detail_due(entry, sale, today):
+    """상세를 (다시) 받아야 하는지. 명세서가 이미 있는 항목은 다시 받지 않는다 (TOP 20 은 따로 날마다 받는다).
+
+    명세서는 매각기일 1주 전까지 작성되므로, 아직 없는 항목은 3일마다, 기일 1주 안쪽이면 날마다 다시 본다.
+    """
+    if not entry or entry.get("sale") != sale:
+        return True
+    if spec_key(entry.get("spec")):
+        return False
+    fetched = entry.get("fetched") or ""
+    if fetched >= today:
+        return False
+    try:
+        days_left = (datetime.strptime(sale, "%Y%m%d") - datetime.strptime(today, "%Y-%m-%d")).days
+        age = (datetime.strptime(today, "%Y-%m-%d") - datetime.strptime(fetched, "%Y-%m-%d")).days
+    except ValueError:
+        return True
+    return days_left <= 7 or age >= 3
+
+
+def load_detail_cache():
+    try:
+        return json.loads(DETAIL_CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+DETAIL_KEY_RE = re.compile(r"[가-힣 ]{2,40}\|\d{4}[가-힣]{1,4}\d+\|\d+")
+
+
+def validate_detail_cache(cache):
+    """상세 캐시가 정해진 키·형식만 담고, 자유 기재란에 이름 의심 문자열이 없는지."""
+    problems = []
+    if not isinstance(cache, dict):
+        return ["최상위가 객체가 아님"]
+    for n, (key, entry) in enumerate(cache.items()):
+        where = f"항목 {n}"
+        if not DETAIL_KEY_RE.fullmatch(key) or find_names_strict(key):
+            problems.append(f"{where}: 키 형식이 다름")
+        if not isinstance(entry, dict) or set(entry) - {"area", "spec", "sale", "fetched", "used"}:
+            problems.append(f"{where}: 허용되지 않은 키")
+            continue
+        if entry.get("area") is not None and not isinstance(entry["area"], (int, float)):
+            problems.append(f"{where}: area 가 숫자가 아님")
+        for k in ("fetched", "used"):
+            if k in entry and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(entry[k])):
+                problems.append(f"{where}: {k} 형식이 다름")
+        if "sale" in entry and not re.fullmatch(r"\d{8}|", str(entry["sale"])):
+            problems.append(f"{where}: sale 형식이 다름")
+        spec = entry.get("spec")
+        if spec is None:
+            continue
+        if not isinstance(spec, dict) or set(spec) - {"문서", *SPEC_INT_KEYS, *SPEC_TEXT_KEYS}:
+            problems.append(f"{where}: spec 에 허용되지 않은 키")
+            continue
+        if not re.fullmatch(r"[0-9A-Fa-f]*", str(spec.get("문서", ""))):
+            problems.append(f"{where}: 문서 ID 형식이 다름")
+        if any(spec.get(k) is not None and not isinstance(spec[k], int) for k in SPEC_INT_KEYS):
+            problems.append(f"{where}: spec 날짜가 숫자가 아님")
+        for k in SPEC_TEXT_KEYS:
+            value = spec.get(k, "")
+            if not isinstance(value, str):
+                problems.append(f"{where}: spec '{k}' 가 글이 아님")
+            elif find_names_strict(value):
+                problems.append(f"{where}: spec '{k}' 에 이름 의심 문자열 ({len(find_names_strict(value))}개)")
+    return problems
+
+
+def detail_cache_text(cache):
+    return json.dumps(cache, ensure_ascii=False, indent=1, sort_keys=True)
+
+
+# ---------------------------------------------------------------------------
 # 조회
 # ---------------------------------------------------------------------------
 
@@ -488,41 +631,54 @@ class CourtClient:
 # 물건 하나
 # ---------------------------------------------------------------------------
 
-def check_item(client, row, cache, stamp):
-    """TOP 물건 하나의 판정 컬럼 dict."""
+def spec_columns(spec):
+    """명세서 요약 → CSV 에 쓰는 날짜 컬럼."""
+    deadline = spec.get("배당요구종기")
+    return {
+        "등기최선순위일자": spec.get("최선순위일자"),
+        "배분요구종기": f"{deadline // 10000}/{deadline // 100 % 100:02d}/{deadline % 100:02d}" if deadline else "",
+        "명세서작성일": spec.get("작성일"),
+    }
+
+
+def has_occupants(cache, spec):
+    key = spec_key(spec)
+    return bool(key) and cache.get(key, {}).get("v") == PARSER_VERSION
+
+
+def judge_cached(spec, cache, stamp):
+    """명세서 요약 + 캐시에 있는 점유자 표로 판정 (조회 없음)."""
+    entry = cache[spec_key(spec)]
+    entry["used"] = stamp
+    info = {"ndstrcRghCtt": spec["인수권리"], "sprfcExstcDts": spec["지상권"], "gdsSpcfcRmk": spec["비고"]}
+    risk, deposit, n = judge_spec(entry["점유자"], spec.get("최선순위일자"), spec.get("배당요구종기"), info)
+    return {**spec_columns(spec), "권리확인": SPEC, "인수위험": risk, "인수보증금": deposit, "선순위임차인수": n}
+
+
+def check_item(client, row, cache, stamp, details):
+    """물건 하나의 판정 컬럼 dict. 상세를 새로 받아 상세 캐시(details)도 갱신한다."""
     code = client.court_codes.get(str(row["법원"]).strip())
     if not code:
         raise RuntimeError("법원 코드를 찾지 못함")
     case_no, item_no = str(row["사건번호"]), int(row["물건번호"])
     detail = client.detail(code, case_no, item_no)
     info = detail["dspslGdsDxdyInfo"]
+    entry = detail_entry(detail, sale_of(row), stamp)
+    details[item_key(row)] = entry
+    spec = entry["spec"]
 
-    senior_dates = parse_dates(info.get("tprtyRnkHypthcStngDts"))
-    senior = max(senior_dates) if senior_dates else None
-    deadlines = [ymd(d.get("dstrtDemnLstprdYmd")) for d in detail.get("dstrtDemnInfo") or []]
-    deadline = min(filter(None, deadlines), default=None)
-    out = {
-        "등기최선순위일자": senior,
-        "배분요구종기": f"{deadline // 10000}/{deadline // 100 % 100:02d}/{deadline % 100:02d}" if deadline else "",
-        "명세서작성일": ymd(info.get("gdsSpcfcWrtYmd")),
-    }
+    if not spec_key(spec):
+        risk, n = judge_survey(client.survey(code, case_no), spec["최선순위일자"])
+        return {**spec_columns(spec), "권리확인": UNVERIFIED, "인수위험": risk, "인수보증금": None,
+                "선순위임차인수": n}
 
-    doc_id = info.get("dspslGdsSpcfcEcdocId")
-    if not doc_id or not out["명세서작성일"]:
-        risk, n = judge_survey(client.survey(code, case_no), senior)
-        return {**out, "권리확인": UNVERIFIED, "인수위험": risk, "인수보증금": None, "선순위임차인수": n}
-
-    key = f"{doc_id}:{out['명세서작성일']}"
-    if cache.get(key, {}).get("v") != PARSER_VERSION:
+    if not has_occupants(cache, spec):
         occupants = parse_spec_pdf(client.spec_pdf(code, item_no, info))
         if occupants is None:
             raise RuntimeError("명세서에서 점유자 표를 찾지 못함")
-        cache[key] = {"점유자": occupants, "v": PARSER_VERSION}
+        cache[spec_key(spec)] = {"점유자": occupants, "v": PARSER_VERSION}
         time.sleep(0.5)
-    cache[key]["used"] = stamp
-
-    risk, deposit, n = judge_spec(cache[key]["점유자"], senior, deadline, info)
-    return {**out, "권리확인": SPEC, "인수위험": risk, "인수보증금": deposit, "선순위임차인수": n}
+    return judge_cached(spec, cache, stamp)
 
 
 # ---------------------------------------------------------------------------
@@ -608,9 +764,9 @@ def validate_cache(cache):
     return problems
 
 
-def check_before_write(frames, cache):
-    """쓰려는 CSV(전체 칸)와 캐시를 검사. 문제 목록."""
-    problems = []
+def check_before_write(frames, cache, details):
+    """쓰려는 CSV(전체 칸)와 캐시 두 개를 검사. 문제 목록."""
+    problems = [f"{DETAIL_CACHE_PATH.name} {p}" for p in validate_detail_cache(json.loads(detail_cache_text(details)))]
     for path, df in frames:
         on_disk = pd.read_csv(io.StringIO(df.to_csv(index=False)), dtype=str, keep_default_na=False)
         problems += [f"{where}: 이름 의심 문자열 ({n}글자)" for where, n in scan_frame(on_disk, path.name)]
@@ -630,8 +786,11 @@ def legacy_risk(warning):
     return "물건비고: " + " ".join(words) if words else ""
 
 
-def process(path, client, cache, stamp, rank_col):
-    """판정 컬럼을 붙인 DataFrame. 쓰지는 않는다 (main 에서 검사 뒤에 쓴다)."""
+def process(path, client, cache, details, stamp, rank_col, budget):
+    """판정 컬럼을 붙인 DataFrame. 쓰지는 않는다 (main 에서 검사 뒤에 쓴다).
+
+    budget: {"pdf": 남은 건수}. TOP 밖 물건이 새 명세서 PDF 를 받을 때마다 줄인다 (두 CSV 가 같이 쓴다).
+    """
     df = pd.read_csv(path, encoding="utf-8-sig", dtype={"물건관리번호": str})
     print(f"\n대상 CSV: {path} ({len(df)}건)")
     if df.empty:
@@ -646,8 +805,10 @@ def process(path, client, cache, stamp, rank_col):
     top = df.sort_values(rank_col, na_position="last").head(TOP_N)
     for idx, row in top.iterrows():
         label = f"{row['법원']} {row['사건번호']}-{int(row['물건번호'])}"
+        if client is None:
+            continue            # 사이트 접속 자체가 안 되면 예전처럼 미조회(물건비고 판정)로 둔다
         try:
-            result = check_item(client, row, cache, stamp)
+            result = check_item(client, row, cache, stamp, details)
         except Exception as exc:  # 한 물건 실패로 나머지를 버리지 않는다
             warn(f"{label}: 권리 조회 실패 ({type(exc).__name__}: {str(exc)[:120]})")
             df.loc[idx, ["권리확인", "인수위험"]] = [FAILED, "권리 미확인(조회 실패)"]
@@ -660,6 +821,34 @@ def process(path, client, cache, stamp, rank_col):
     counts = df.loc[top.index, "권리확인"].value_counts().to_dict()
     risky = (df.loc[top.index, "인수위험"] != "").sum()
     print(f"  TOP {len(top)}: {counts} · 인수위험 {risky}건")
+
+    # TOP 밖: 상세 캐시의 명세서 요약으로 판정한다. 점유자 표가 없으면 한도 안에서 새로 받는다.
+    rest = df.drop(index=top.index)
+    rest = rest.assign(_sale=rest.apply(sale_of, axis=1)).sort_values("_sale")
+    cached = fetched = 0
+    for idx, row in rest.iterrows():
+        spec = (details.get(item_key(row)) or {}).get("spec")
+        if not spec_key(spec):
+            continue            # 명세서 없음 또는 상세 캐시 없음 → 미조회 그대로
+        try:
+            if has_occupants(cache, spec):
+                result = judge_cached(spec, cache, stamp)
+                cached += 1
+            elif client is not None and budget["pdf"] > 0:
+                budget["pdf"] -= 1
+                result = check_item(client, row, cache, stamp, details)
+                fetched += 1
+                time.sleep(0.5)
+            else:
+                continue
+        except Exception as exc:
+            # TOP 밖은 실패해도 예전처럼 미조회로 둔다 (조회 실패로 바꾸면 안전한 물건이 목록에서 빠진다)
+            print(f"  ! {row['법원']} {row['사건번호']}-{int(row['물건번호'])}: 명세서 조회 실패 ({type(exc).__name__})")
+            continue
+        for col, value in result.items():
+            df.at[idx, col] = value
+    left = (df.loc[rest.index, "권리확인"] == NOT_CHECKED).sum()
+    print(f"  TOP 밖 {len(rest)}건: 캐시로 판정 {cached} · 새로 조회 {fetched} · 미조회 {left}")
     return df
 
 
@@ -676,20 +865,23 @@ def main():
         return
 
     cache = load_cache()
+    details = load_detail_cache()
     try:
         client = CourtClient()
     except Exception as exc:
-        warn(f"법원경매 사이트 접속 실패로 권리분석을 건너뜁니다 ({type(exc).__name__}: {str(exc)[:120]})")
-        return
+        # 접속이 안 돼도 캐시만으로 TOP 밖 물건은 판정할 수 있다. TOP 20 은 미조회로 남는다.
+        warn(f"법원경매 사이트 접속 실패: 캐시로만 권리분석합니다 ({type(exc).__name__}: {str(exc)[:120]})")
+        client = None
 
     frames = []
+    budget = {"pdf": NON_TOP_PDF_MAX}
     for path, rank_col in paths:
-        df = process(path, client, cache, stamp, rank_col)
+        df = process(path, client, cache, details, stamp, rank_col, budget)
         if df is not None:
             frames.append((path, df))
     cache = prune_cache(cache, stamp)
 
-    problems = check_before_write(frames, cache)
+    problems = check_before_write(frames, cache, details)
     if problems:
         report(problems)
         mark_blocked()
@@ -699,6 +891,7 @@ def main():
         df.to_csv(path, index=False, encoding="utf-8-sig")
         print(f"{path} 에 덮어썼습니다.")
     CACHE_PATH.write_text(cache_text(cache), encoding="utf-8")
+    DETAIL_CACHE_PATH.write_text(detail_cache_text(details), encoding="utf-8")
 
 
 if __name__ == "__main__":

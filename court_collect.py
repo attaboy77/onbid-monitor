@@ -36,23 +36,31 @@ tools/court_capture.py 로 캡처해 보니 물건상세검색은 아래 엔드�
     data/court_residential_YYYY-MM-DD.csv   주택
     data/court_commercial_latest.json       상가 신규 판별용
     data/court_residential_latest.json      주택 신규 판별용
+    data/court_detail_cache.json            물건 상세 캐시 (대지권 면적 + 매각물건명세서 머리 항목, fill_details 참고)
+
+집합건물은 목록 응답에 토지면적이 없어 물건 상세의 대지권 비율로 '대지권면적' 컬럼을 채운다.
+'건물현황' 컬럼에는 목록의 건물 내역(pjbBuldList: 구조·용도·층별 면적) 원문을 이름을 가려 남긴다.
+상세 페이지의 건축물현황 표는 이 컬럼을 building_rows() 로 나눠 그린다.
 """
 
+import json
 import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pandas as pd
 import requests
 
 from name_guard import mask_names
-# 수익률 역산 가정과 공통 필터는 온비드 수집기와 같은 값을 쓴다. 한쪽만 바꾸면 비교가 어긋난다.
+# 수익률 역산 가정과 공통 필터, 층 파싱은 온비드 수집기와 같은 것을 쓴다. 한쪽만 바꾸면 비교가 어긋난다.
 from onbid_collect2 import (
     CATEGORIES as ONBID_CATEGORIES,
     EXCLUDE_SHARE,
     MIN_PY,
     add_rent_columns,
+    extract_floor,
     save_empty,
     save_output,
 )
@@ -255,41 +263,155 @@ def collect_region(session, target, category, start, end):
 # ---------------------------------------------------------------------------
 
 AREA_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*㎡")
-FLOOR_RE = re.compile(r"(지하)?(\d+)층")
-HO_RE = re.compile(r"(비|B)?(\d{3,4})호")
+# 칸 너비 때문에 숫자 중간에서 줄이 바뀐 경우: '3층 81\n8.09㎡' → '3층 818.09㎡'
+WRAPPED_NUM_RE = re.compile(r"(\d)[ \t]*\n[ \t]*(?=[\d,]*\.?\d+[ \t]*㎡)")
+FLOOR_WORD_RE = re.compile(r"층|지하|지층|옥탑|다락|계단|내역")
+
+
+def building_rows(text):
+    """건물 내역 원문 → (구조·용도 줄 목록, [{'구분', '면적', '제외'}]).
+
+    '철근콘크리트조 라멘조 3층 시장\\n1층 811.58㎡\\n옥탑 83.52㎡(연면적제외)' 같은 글이다.
+    ㎡ 가 없는 줄은 구조·용도, ㎡ 앞의 글은 구분(층)으로 본다. 집합건물은 '철근콘크리트조 56.88㎡' 처럼
+    층 없이 전유면적만 오므로 그 앞 글은 구조로 옮기고 구분은 '건물' 로 둔다.
+    '제외' 는 연면적 제외 표기나 '내역'(위 층 면적의 일부)이라 합계에 넣지 않는 행이다.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return [], []
+    desc, rows = [], []
+    for line in WRAPPED_NUM_RE.sub(r"\1", text).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        matches = list(AREA_RE.finditer(line))
+        if not matches:
+            desc.append(line)
+            continue
+        start = 0
+        for m in matches:
+            label = line[start:m.start()].strip(" :,·")
+            start = m.end()
+            if label and not FLOOR_WORD_RE.search(label):
+                desc.append(label)
+                label = "건물"
+            # '내역 …'·'내 19.32㎡' 는 위 층 면적의 일부(내역)라 합계에서 뺀다
+            rows.append({"구분": label or "건물", "면적": float(m.group(1).replace(",", "")),
+                         "제외": "제외" in line or label.startswith("내")})
+    return desc, rows
 
 
 def sum_area(text):
     """'1층 92.34㎡\\n2층 66.09㎡' 같은 면적 목록을 합산한다. '(연면적 제외)' 줄은 뺀다."""
-    if not isinstance(text, str):
-        return None
-    total, found = 0.0, False
-    for line in text.splitlines():
-        if "제외" in line:
-            continue
-        for m in AREA_RE.finditer(line):
-            total += float(m.group(1).replace(",", ""))
-            found = True
-    return round(total, 2) if found else None
+    _, rows = building_rows(text)
+    kept = [r["면적"] for r in rows if not r["제외"]]
+    return round(sum(kept), 2) if kept else None
 
 
-def extract_floor(buld_list):
-    """'12층1212호', '지하1층 B101호' 에서 층을 뽑는다. 건물 전체 매각이면 층을 정하지 않는다."""
-    if not isinstance(buld_list, str) or not buld_list:
-        return None, ""
-    m = FLOOR_RE.search(buld_list)
-    if not m:
-        # '지층비102호', '지하층비104호' 처럼 숫자 없이 지하만 표기한 경우
-        if re.search(r"지(하)?층", buld_list):
-            return None, "Y"
-        # 층 표기 없이 호수만 있는 경우: '501호' → 5층, '비01호'/'B01호' → 지하
-        h = HO_RE.search(buld_list)
-        if h:
-            if h.group(1):
-                return None, "Y"
-            return int(h.group(2)[:-2]), ""
-        return None, ""
-    return int(m.group(2)), "Y" if m.group(1) else ""
+def item_floor(main):
+    """'지1층비01호', '12층1212호' 같은 목록(buldList)에서 층을 뽑고, 없으면 소재지(printSt)에서 뽑는다.
+
+    예전에는 '(지하)?(\\d+)층' 만 봐서 '지1층'·'제지2층' 을 지상층으로 읽었다 (2026-12 수정).
+    """
+    floor, basement = extract_floor(main.get("buldList"))
+    if floor is None and not basement:
+        floor, basement = extract_floor(main.get("printSt"))
+    return floor, basement
+
+
+# 물건 상세 캐시. 대지권 면적(rgltLandLstAll)과 매각물건명세서 머리 항목은 목록 응답에 없고
+# 물건 상세(court_rights.CourtClient.detail)에만 있다. 상세 응답은 사진 때문에 물건당 2~6MB·약 2초라
+# 날마다 전부 받지 않고 물건별로 캐시해 새 물건(과 명세서가 아직 없는 물건)만 받는다.
+# 캐시 키는 '법원|사건번호|물건번호' (이름이 들어가지 않는다). 항목 형식·다시 받는 조건은
+# court_rights.detail_entry / detail_due, 저장 전 검사는 court_rights.validate_detail_cache.
+DETAIL_CACHE_KEEP_DAYS = 60
+DETAIL_FETCH_MAX = 150        # 한 번에 새로 받을 최대 건수 (첫 실행 230건 남짓 → 이틀에 나눠 받음, 이후 하루 10~40건)
+DETAIL_FAIL_STOP = 5          # 연속 실패가 이만큼이면 남은 조회를 그만둔다
+NUM_RE = re.compile(r"[\d,]+(?:\.\d+)?")
+
+
+def land_right_area(detail):
+    """상세 응답의 대지권 목록으로 대지권 면적(㎡)을 계산한다. 목록이 없으면 None.
+
+    필지마다 '토지면적 × 대지권비율(분자/분모)' 를 더한다.
+    예: 3필지 659.2+659.2+659.1㎡, 비율 1977.5분의 8.973 → 8.973㎡
+    """
+    total, seen = 0.0, set()
+    for group in detail.get("rgltLandLstAll") or []:
+        for land in group if isinstance(group, list) else [group]:
+            key = (land.get("dspslObjctSeq"), land.get("rgltLandSeq"), land.get("rgltLandLtnoAddr"))
+            if key in seen:
+                continue
+            seen.add(key)
+            area = NUM_RE.search(str(land.get("landArDts") or ""))
+            try:
+                num = float(str(land.get("rgltRateNmrtVal")).replace(",", ""))
+                den = float(str(land.get("rgltRateDnmnVal")).replace(",", ""))
+            except (TypeError, ValueError):
+                continue
+            if not area or den <= 0:
+                continue
+            total += float(area.group().replace(",", "")) * num / den
+    return round(total, 2) if seen and total > 0 else None
+
+
+def fill_details(df):
+    """물건 상세 캐시를 채우고 '대지권면적' 컬럼을 붙인다. 실패해도 수집은 계속한다."""
+    # court_rights 가 무거운 의존성(pdfplumber)을 가져오고 이 모듈을 import 하므로 필요할 때만
+    from court_rights import (
+        DETAIL_CACHE_PATH, CourtClient, detail_cache_text, detail_due, detail_entry, item_key,
+        load_detail_cache, sale_of, validate_detail_cache,
+    )
+    from name_guard import report
+
+    cache = load_detail_cache()
+    today = datetime.now(KST).strftime("%Y-%m-%d")
+    keys = [item_key(r) for _, r in df.iterrows()]
+    sales = [sale_of(r) for _, r in df.iterrows()]
+    # 매각기일이 가까운 것부터 (한도에 걸려도 곧 입찰할 물건이 먼저 채워진다)
+    need = sorted((s, i) for i, k, s in zip(df.index, keys, sales) if detail_due(cache.get(k), s, today))
+
+    if need:
+        print(f"  물건 상세 조회: {len(need)}건 대상, 이번에 최대 {DETAIL_FETCH_MAX}건 (캐시 {len(cache)}건)")
+        try:
+            client = CourtClient()
+        except Exception as exc:
+            print(f"  ! 상세 조회용 접속 실패, 건너뜁니다: {type(exc).__name__}")
+            need = []
+        fails = 0
+        for n, (sale, i) in enumerate(need[:DETAIL_FETCH_MAX], 1):
+            row = df.loc[i]
+            try:
+                code = client.court_codes[str(row["법원"]).strip()]
+                detail = client.detail(code, str(row["사건번호"]), int(row["물건번호"]))
+                cache[keys[df.index.get_loc(i)]] = detail_entry(detail or {}, sale, today)
+                fails = 0
+            except Exception as exc:
+                fails += 1
+                print(f"    ! {row['물건관리번호']} 상세 조회 실패 ({type(exc).__name__})")
+                if fails >= DETAIL_FAIL_STOP:
+                    print("  ! 연속 실패로 남은 상세 조회를 그만둡니다.")
+                    break
+            if n % 50 == 0:
+                print(f"    {n}/{min(len(need), DETAIL_FETCH_MAX)}")
+            time.sleep(0.5)
+
+    df["대지권면적"] = [cache.get(k, {}).get("area") for k in keys]
+    for k in keys:
+        if k in cache:
+            cache[k]["used"] = today
+    cutoff = (datetime.now(KST) - timedelta(days=DETAIL_CACHE_KEEP_DAYS)).strftime("%Y-%m-%d")
+    cache = {k: v for k, v in cache.items() if v.get("used", "") >= cutoff}
+
+    problems = validate_detail_cache(json.loads(detail_cache_text(cache)))
+    if problems:
+        # 캐시는 쓰지 않는다. 대지권면적 컬럼은 숫자뿐이라 CSV 는 그대로 저장한다.
+        report([f"{DETAIL_CACHE_PATH.name} {p}" for p in problems])
+        print("  ! 상세 캐시에 허용되지 않은 값이 있어 저장하지 않았습니다.")
+    else:
+        DETAIL_CACHE_PATH.write_text(detail_cache_text(cache), encoding="utf-8")
+    with_spec = sum(1 for k in keys if (cache.get(k, {}).get("spec") or {}).get("작성일"))
+    print(f"  대지권 면적: {df['대지권면적'].notna().sum()}/{len(df)}건 · 명세서 있음: {with_spec}/{len(df)}건")
+    return df
 
 
 def make_pnu(row):
@@ -330,11 +452,10 @@ def group_items(raw_rows, category):
         main = buildings[0] if buildings else parts[0]
 
         # 건물 면적은 pjbBuldList 에 있다. areaList 는 비어 있는 경우가 많다 (서울 주택 기준 약 1/3).
-        bld_area = sum(filter(None, (
-            sum_area(p.get("pjbBuldList") or p.get("areaList")) for p in buildings
-        ))) or None
+        bld_texts = [p.get("pjbBuldList") or p.get("areaList") for p in buildings]
+        bld_area = sum(filter(None, (sum_area(t) for t in bld_texts))) or None
         land_area = sum(filter(None, (sum_area(p.get("areaList")) for p in lands))) or None
-        floor, basement = extract_floor(main.get("buldList")) if len(buildings) == 1 else (None, "")
+        floor, basement = item_floor(main) if len(buildings) == 1 else (None, "")
 
         appraisal = int(main.get("gamevalAmt") or 0)
         minimum = int(main.get("minmaePrice") or 0)
@@ -379,6 +500,8 @@ def group_items(raw_rows, category):
             "매각장소": main.get("maePlace", ""),
             # 자유 기재란에 임차인 실명이 섞여 온다. 경고는 원문으로 뽑고 저장할 때는 이름을 가린다.
             "물건비고": mask_names(remark),
+            # 층별 면적·구조·용도 원문 (상세 페이지 건축물현황). 건물 목록이 여럿이면 빈 줄로 나눈다
+            "건물현황": "\n\n".join(mask_names(t.strip()) for t in bld_texts if isinstance(t, str) and t.strip()),
         })
     return pd.DataFrame(items)
 
@@ -416,7 +539,11 @@ def build_dataframe(raw_rows, category):
 
     # 온비드와 같은 식으로 계산하되, 가정낙찰가는 max(최저매각가 × 1.05, 감정가 × 70%) 로 잡는다.
     add_rent_columns(df, "감정가", category, min_price_col="최저매각가")
-    return df
+    try:
+        return fill_details(df)
+    except Exception as exc:   # 상세는 부가 정보라 실패해도 물건 수집 결과는 저장한다
+        print(f"  ! 물건 상세 채우기 실패, 건너뜁니다 ({type(exc).__name__}: {str(exc)[:120]})")
+        return df
 
 
 # ---------------------------------------------------------------------------

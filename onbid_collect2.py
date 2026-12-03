@@ -235,21 +235,34 @@ def collect_region(params):
 # 필터 및 계산
 # ---------------------------------------------------------------------------
 
-# "제3층", "제지하2층", "제지1층" 처럼 물건명 안에 붙어 나오는 층수 표기.
-# "지" 또는 "지하" 접두사가 붙으면 지하층이다.
-FLOOR_RE = re.compile(r"제(지하?)?(\d+)층")
+# 층 표기. 온비드 물건명과 법원경매 목록(buldList·printSt)이 같은 함수를 쓴다.
+#   지하: '제지하2층', '제지2층', '지1층', '지하1층', 'B1층' / 숫자 없는 '지층', '지하층' /
+#         호수 앞의 '비'·'B' ('제비102호', '비01호', 'B101호')
+#   지상: '제3층', '12층1212호' / 층 표기 없이 호수만 있으면 '501호' → 5층
+# '지'는 앞에 다른 한글이 붙으면 지하가 아니다 ('…단지1층'). '제'는 예외로 허용한다.
+_LEAD = r"(?:(?<=제)|(?<=지상)|(?<![가-힣A-Za-z]))"
+BASEMENT_FLOOR_RE = re.compile(_LEAD + r"(?:지하|지|B)\s*(\d+)\s*층")
+BASEMENT_MARK_RE = re.compile(_LEAD + r"(?:지하?층|(?:비|B)-?\d+호)")
+FLOOR_RE = re.compile(_LEAD + r"(\d+)\s*층")
+HO_RE = re.compile(r"(?<!\d)(\d{3,4})호")
 
 
 def extract_floor(name):
-    """물건명에서 층수를 뽑는다. 지하층은 지하여부를 'Y'로 별도 표시한다."""
-    if not isinstance(name, str):
+    """층 표기에서 (층, 지하여부 'Y'/'') 를 뽑는다. 지하인데 층 숫자가 없으면 (None, 'Y')."""
+    if not isinstance(name, str) or not name:
         return None, ""
+    m = BASEMENT_FLOOR_RE.search(name)
+    if m:
+        return int(m.group(1)), "Y"
+    if BASEMENT_MARK_RE.search(name):
+        return None, "Y"
     m = FLOOR_RE.search(name)
-    if not m:
-        return None, ""
-    floor = int(m.group(2))
-    is_basement = "Y" if m.group(1) else ""
-    return floor, is_basement
+    if m:
+        return int(m.group(1)), ""
+    m = HO_RE.search(name)
+    if m and int(m.group(1)[:-2]) > 0:
+        return int(m.group(1)[:-2]), ""
+    return None, ""
 
 
 def floor_coefficient(floor, is_basement):

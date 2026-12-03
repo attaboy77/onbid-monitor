@@ -10,7 +10,8 @@
     1) court_collect.py 는 물건비고를 저장하기 전에 mask_names() 로 이름을 '○○○' 로 가린다.
        court_rights.py 는 판정 컬럼과 캐시를 쓰기 전에 court_rights.validate_*() 로 검사하고,
        걸리면 아무것도 쓰지 않고 실패한다.
-    2) 이 스크립트를 커밋 직전에 돌려 디스크에 남은 그날 court CSV 전체와 권리분석 캐시를 다시 본다.
+    2) 이 스크립트를 커밋 직전에 돌려 디스크에 남은 그날 court CSV 전체와 권리분석 캐시,
+       물건 상세 캐시(명세서 자유 기재란을 가린 원문이 들어 있다)를 다시 본다.
        이름처럼 보이는 문자열이 있거나 1)에서 권리분석이 막혔으면 exit 1 로 실행을 실패시켜
        커밋·배포를 막는다.
 
@@ -25,7 +26,7 @@
 
 실행
 ----
-    python name_guard.py               가장 최근 날짜의 court CSV + 캐시
+    python name_guard.py               가장 최근 날짜의 court CSV + 캐시 두 개
     python name_guard.py 2026-11-05    특정 날짜
 """
 
@@ -123,6 +124,44 @@ def mask_names(text):
     return text
 
 
+# 이름이 사람 말 '앞'에 오는 경우. 명세서 비고·인수되는 권리 같은 자유 기재란에 자주 나온다.
+#   '홍길동(임차인)', '홍길동의 임차권', '홍길동 소유지분', '홍길동 점유'
+# 자유 기재란 원문을 저장할 때만 쓴다 (CSV 전체 검사에 넣으면 오탐으로 커밋이 막힐 수 있다).
+BEFORE_ROLE_RE = re.compile(
+    r"(?<![가-힣])([가-힣]{2,6})(?=\s*(?:\(\s*|의\s*|은\s*|는\s*|이\s*|가\s*)?"
+    r"(?:" + "|".join(sorted(ROLE_WORDS, key=len, reverse=True)) + r"|소유|점유|임차|전입|명의|외\s*\d+\s*명))"
+)
+
+
+def _name_spans_before(text):
+    spans = []
+    for m in BEFORE_ROLE_RE.finditer(text):
+        name = _strip_particle(m.group(1))
+        if not 2 <= len(name) <= 4 or name[0] not in SURNAMES:
+            continue
+        if name in STOPWORDS or name[:2] in STOPWORDS:
+            continue
+        spans.append((m.start(1), m.start(1) + len(name)))
+    return spans
+
+
+def find_names_strict(text):
+    """find_names + 사람 말 앞의 이름. 자유 기재란을 저장하는 캐시 검사용."""
+    if not isinstance(text, str):
+        return []
+    return [end - start for start, end in _name_spans(text) + _name_spans_before(text)]
+
+
+def mask_names_strict(text):
+    """mask_names 에 더해 '홍길동(임차인)'·'홍길동 소유' 처럼 사람 말 앞의 이름도 가린다."""
+    if not isinstance(text, str):
+        return text
+    text = mask_names(text)
+    for start, end in reversed(_name_spans_before(text)):
+        text = text[:start] + MASK + text[end:]
+    return text
+
+
 def has_hangul(text):
     return bool(re.search(r"[가-힣]", str(text)))
 
@@ -163,6 +202,15 @@ def scan_files(stamp):
             problems.append(f"{CACHE_PATH.name}: JSON 을 읽지 못함")
         else:
             problems += [f"{CACHE_PATH.name} {p}" for p in court_rights.validate_cache(cache)]
+
+    detail_path = court_rights.DETAIL_CACHE_PATH
+    if detail_path.exists():
+        try:
+            detail = json.loads(detail_path.read_text(encoding="utf-8"))
+        except ValueError:
+            problems.append(f"{detail_path.name}: JSON 을 읽지 못함")
+        else:
+            problems += [f"{detail_path.name} {p}" for p in court_rights.validate_detail_cache(detail)]
     return problems
 
 
