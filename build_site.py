@@ -211,57 +211,12 @@ MASKED_NAME_RE = re.compile(r"\((?:[^()]|\([^()]*\))*\*(?:[^()]|\([^()]*\))*\)")
 # ---- 출력 직전 이름 가림 ---------------------------------------------------------
 # 저장본(court CSV·물건 상세 캐시)이 수집 단계 마스킹을 빠져나가 실명을 담고 있어도 페이지로는
 # 내보내지 않도록, 자유 기재란(물건비고·최선순위 설정·인수되는 권리·비고란)을 쓰기 직전에 한 번 더 가린다.
-# name_guard 의 '사람 말 앞뒤' 규칙에 더해, 그 규칙이 놓친 꼴을 잡는다. 지나치게 가려지는 쪽을 택한다.
-_SURNAMES = name_guard.SURNAMES
-# 성씨 글자로 시작하지만 이름이 아닌 일반 낱말 ('위반내용 :', '사유로 인하여 지분비율' 등)
-_STOP = set(name_guard.STOPWORDS) | {
-    "위반내용", "내용", "사항", "참고사항", "특기사항", "비고", "참고", "주의", "기타", "용도", "구조",
-    "면적", "상호", "명칭", "인하여", "의하여", "대하여", "관하여", "위하여", "공유자", "공유", "대지",
-}
-_OUT_ROLE = r"(?:신청채권자|채권자|가처분권자|가압류권자|근저당권자|전세권자|권리자|신고자|매수인|양도인|양수인)"
-_OUT_NAME_RES = (
-    # '홍길동(상호)이 …' : 이름 바로 뒤 괄호 + 이/가
-    re.compile(r"(?<![가-힣])([가-힣]{3})(?=\s*\([^()]{1,30}\)\s*[이가](?![가-힣]))"),
-    # '신청채권자는 홍길동,' '신청채권자(홍길동)' '가처분권자 홍길동'
-    re.compile(_OUT_ROLE + r"\s*(?:은|는|:|：)?\s*\(?\s*([가-힣]{2,4})(?=\s*(?:[,)·/]|및|외|$|\s))"),
-    # '홍길동 지분: 가압류'
-    re.compile(r"(?<![가-힣])([가-힣]{2,4})(?=\s*지분)"),
-    # '- 홍길동: 주택임차권의 …' : 줄·항목 머리의 '이름:'
-    re.compile(r"(?:^|[\n/·]|-)\s*([가-힣]{2,4})(?=\s*[:：])"),
-    # '-홍길동이 공사대금 …의 채권에 대한 유치권신고'
-    re.compile(r"(?<![가-힣])([가-힣]{3})(?=[이가]\s[^\n]{0,80}?유치권)"),
-)
-
-
+# 규칙은 name_guard.mask_names_output 한 곳에만 둔다 (수집·권리분석이 저장 직전에 쓰는 것과 같다).
 def mask_out(s):
     """자유 기재란을 페이지에 쓰기 직전에 이름처럼 보이는 부분을 '○○○' 로 바꾼다."""
     if not s:
         return s
-    s = name_guard.mask_names_strict(str(s))
-    for rx in _OUT_NAME_RES:
-        spans = []
-        for m in rx.finditer(s):
-            name = m.group(1)
-            if (name[0] in _SURNAMES and name not in _STOP and name[:2] not in _STOP
-                    and not name.endswith("하여")):
-                spans.append(m.span(1))
-        for a, b in reversed(spans):
-            s = s[:a] + name_guard.MASK + s[b:]
-    return mask_known(s)
-
-
-# 공개 사이트에서 실제로 노출이 확인된 실명. 위 규칙이 놓쳐도 출력 직전에 반드시 가린다.
-KNOWN_NAMES = ("박봉식", "박주선", "방수덕", "염동열", "인민숙", "조동진", "최병무")
-
-
-def mask_known(s):
-    """확인된 실명 목록을 '○○○' 로 바꾼다. 규칙 판단 없이 문자열 치환만 한다."""
-    if not s:
-        return s
-    s = str(s)
-    for n in KNOWN_NAMES:
-        s = s.replace(n, "○○○")
-    return s
+    return name_guard.mask_names_output(str(s))
 
 
 def text(v):

@@ -74,7 +74,7 @@ court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv �
     data/court_detail_cache.json   {"법원|사건번호|물건번호": {"area", "spec", "sale", "fetched", "used"}}
     물건 상세 JSON 의 요약 (court_collect.fill_details 가 만들고, 여기서 TOP 20 을 새로 받으면 갱신한다).
     spec 은 명세서 머리 항목이다. 자유 기재란(인수되는 권리·지상권·비고·최선순위 설정)은 사이트에 보여 주려고
-    원문을 남기되, 저장 전에 name_guard.mask_names_strict 로 이름을 가리고 validate_detail_cache 로 다시 본다.
+    원문을 남기되, 저장 전에 name_guard.mask_names_output 으로 이름을 가리고 validate_detail_cache 로 다시 본다.
 
 이름 검사
 ---------
@@ -105,7 +105,7 @@ import requests
 import html as html_lib
 
 from court_collect import HEADERS as COURT_HEADERS, land_right_area
-from name_guard import find_names_strict, has_hangul, mark_blocked, mask_names_strict, report, scan_frame
+from name_guard import find_names_output, has_hangul, mark_blocked, mask_names_output, report, scan_frame
 from onbid_telegram import INHERIT_RISK_WORDS, SECTIONS, warn
 
 try:
@@ -444,7 +444,7 @@ def free_text(value):
     for _ in range(2):          # '&amp;quot;' 처럼 두 번 이스케이프된 칸이 있다
         text = html_lib.unescape(text)
     text = re.sub(r"[ \t\u3000]+", " ", text).strip()
-    return mask_names_strict(text) if has_content(text) else ""
+    return mask_names_output(text) if has_content(text) else ""
 
 
 def spec_summary(detail):
@@ -513,7 +513,7 @@ def validate_detail_cache(cache):
         return ["최상위가 객체가 아님"]
     for n, (key, entry) in enumerate(cache.items()):
         where = f"항목 {n}"
-        if not DETAIL_KEY_RE.fullmatch(key) or find_names_strict(key):
+        if not DETAIL_KEY_RE.fullmatch(key) or find_names_output(key):
             problems.append(f"{where}: 키 형식이 다름")
         if not isinstance(entry, dict) or set(entry) - {"area", "spec", "sale", "fetched", "used"}:
             problems.append(f"{where}: 허용되지 않은 키")
@@ -539,8 +539,8 @@ def validate_detail_cache(cache):
             value = spec.get(k, "")
             if not isinstance(value, str):
                 problems.append(f"{where}: spec '{k}' 가 글이 아님")
-            elif find_names_strict(value):
-                problems.append(f"{where}: spec '{k}' 에 이름 의심 문자열 ({len(find_names_strict(value))}개)")
+            elif find_names_output(value):
+                problems.append(f"{where}: spec '{k}' 에 이름 의심 문자열 ({len(find_names_output(value))}개)")
     return problems
 
 

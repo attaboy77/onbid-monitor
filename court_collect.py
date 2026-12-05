@@ -53,7 +53,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-from name_guard import mask_names
+from name_guard import mask_names_output
 # 수익률 역산 가정과 공통 필터, 층 파싱은 온비드 수집기와 같은 것을 쓴다. 한쪽만 바꾸면 비교가 어긋난다.
 from onbid_collect2 import (
     CATEGORIES as ONBID_CATEGORIES,
@@ -499,9 +499,10 @@ def group_items(raw_rows, category):
             "매각기일": main.get("maeGiil", ""),
             "매각장소": main.get("maePlace", ""),
             # 자유 기재란에 임차인 실명이 섞여 온다. 경고는 원문으로 뽑고 저장할 때는 이름을 가린다.
-            "물건비고": mask_names(remark),
+            # 사이트 출력·커밋 전 검사와 같은 함수(name_guard.mask_names_output)를 쓴다.
+            "물건비고": mask_names_output(remark),
             # 층별 면적·구조·용도 원문 (상세 페이지 건축물현황). 건물 목록이 여럿이면 빈 줄로 나눈다
-            "건물현황": "\n\n".join(mask_names(t.strip()) for t in bld_texts if isinstance(t, str) and t.strip()),
+            "건물현황": "\n\n".join(mask_names_output(t.strip()) for t in bld_texts if isinstance(t, str) and t.strip()),
         })
     return pd.DataFrame(items)
 

@@ -7,7 +7,8 @@
     - 매각물건명세서·현황조사서 (court_rights.py 가 읽는다)
 
 그래서 두 겹으로 막는다.
-    1) court_collect.py 는 물건비고를 저장하기 전에 mask_names() 로 이름을 '○○○' 로 가린다.
+    1) court_collect.py 는 물건비고·건물현황을, court_rights.py 는 명세서 자유 기재란을 저장하기 전에
+       mask_names_output() 로 이름을 '○○○' 로 가린다 (build_site.py 도 페이지에 쓰기 직전 같은 함수를 건다).
        court_rights.py 는 판정 컬럼과 캐시를 쓰기 전에 court_rights.validate_*() 로 검사하고,
        걸리면 아무것도 쓰지 않고 실패한다.
     2) 이 스크립트를 커밋 직전에 돌려 디스크에 남은 그날 court CSV 전체와 권리분석 캐시,
@@ -162,6 +163,75 @@ def mask_names_strict(text):
     return text
 
 
+# ---------------------------------------------------------------------------
+# 자유 기재란 마스킹 (저장 직전·출력 직전·커밋 전 검사가 모두 이것 하나를 쓴다)
+# ---------------------------------------------------------------------------
+# mask_names_strict 의 '사람 말 앞뒤' 규칙에 더해, 그 규칙이 놓친 꼴을 잡는다. 지나치게 가려지는 쪽을 택한다.
+#   court_collect.py  물건비고·건물현황 저장 직전
+#   court_rights.py   명세서 자유 기재란(최선순위·인수권리·지상권·비고) 캐시 저장 직전
+#   build_site.py     페이지에 쓰기 직전
+#   이 스크립트       커밋 전 검사 (find_names_output: 가렸을 때 글이 바뀌면 이름이 남은 것)
+
+# 성씨 글자로 시작하지만 이름이 아닌 일반 낱말 ('위반내용 :', '사유로 인하여 지분비율' 등)
+OUTPUT_STOPWORDS = STOPWORDS | {
+    "위반내용", "내용", "사항", "참고사항", "특기사항", "비고", "참고", "주의", "기타", "용도", "구조",
+    "면적", "상호", "명칭", "인하여", "의하여", "대하여", "관하여", "위하여", "공유자", "공유", "대지",
+}
+_OUT_ROLE = r"(?:신청채권자|채권자|가처분권자|가압류권자|근저당권자|전세권자|권리자|신고자|매수인|양도인|양수인)"
+OUTPUT_NAME_RES = (
+    # '홍길동(상호)이 …' : 이름 바로 뒤 괄호 + 이/가
+    re.compile(r"(?<![가-힣])([가-힣]{3})(?=\s*\([^()]{1,30}\)\s*[이가](?![가-힣]))"),
+    # '신청채권자는 홍길동,' '신청채권자(홍길동)' '가처분권자 홍길동'
+    re.compile(_OUT_ROLE + r"\s*(?:은|는|:|：)?\s*\(?\s*([가-힣]{2,4})(?=\s*(?:[,)·/]|및|외|$|\s))"),
+    # '홍길동 지분: 가압류'
+    re.compile(r"(?<![가-힣])([가-힣]{2,4})(?=\s*지분)"),
+    # '- 홍길동: 주택임차권의 …' : 줄·항목 머리의 '이름:'
+    re.compile(r"(?:^|[\n/·]|-)\s*([가-힣]{2,4})(?=\s*[:：])"),
+    # '-홍길동이 공사대금 …의 채권에 대한 유치권신고'
+    re.compile(r"(?<![가-힣])([가-힣]{3})(?=[이가]\s[^\n]{0,80}?유치권)"),
+)
+
+# 공개 사이트에서 실제로 노출이 확인된 실명. 위 규칙이 놓쳐도 반드시 가린다.
+KNOWN_NAMES = ("박봉식", "박주선", "방수덕", "염동열", "인민숙", "조동진", "최병무")
+
+
+def mask_known(text):
+    """확인된 실명 목록을 '○○○' 로 바꾼다. 규칙 판단 없이 문자열 치환만 한다."""
+    if not isinstance(text, str):
+        return text
+    for n in KNOWN_NAMES:
+        text = text.replace(n, MASK)
+    return text
+
+
+def mask_names_output(text):
+    """자유 기재란의 이름처럼 보이는 부분을 '○○○' 로 바꾼다.
+    mask_names_strict + 위 규칙 5개 + KNOWN_NAMES 치환. 글이 아니면 그대로 돌려준다."""
+    if not isinstance(text, str) or not text:
+        return text
+    text = mask_names_strict(text)
+    for rx in OUTPUT_NAME_RES:
+        spans = []
+        for m in rx.finditer(text):
+            name = m.group(1)
+            if (name[0] in SURNAMES and name not in OUTPUT_STOPWORDS and name[:2] not in OUTPUT_STOPWORDS
+                    and not name.endswith("하여")):
+                spans.append(m.span(1))
+        for a, b in reversed(spans):
+            text = text[:a] + MASK + text[b:]
+    return mask_known(text)
+
+
+def find_names_output(text):
+    """mask_names_output 이 더 가릴 것이 남아 있는지. 남은 곳마다 1 을 담은 목록 (값은 돌려주지 않는다)."""
+    if not isinstance(text, str) or not text:
+        return []
+    masked = mask_names_output(text)
+    if masked == text:
+        return []
+    return [1] * max(1, masked.count(MASK) - text.count(MASK))
+
+
 def has_hangul(text):
     return bool(re.search(r"[가-힣]", str(text)))
 
@@ -170,14 +240,26 @@ def has_hangul(text):
 # 파일 검사
 # ---------------------------------------------------------------------------
 
+# 저장 직전에 mask_names_output 으로 가리는 자유 기재 컬럼. 커밋 전 검사도 같은 함수로 본다.
+FREE_TEXT_COLUMNS = ("물건비고", "건물현황")
+
+
 def scan_frame(df, label):
-    """DataFrame 의 모든 글자 칸에서 이름처럼 보이는 문자열을 찾는다. [(위치, 글자수)]."""
+    """DataFrame 에서 이름처럼 보이는 문자열을 찾는다. [(위치, 글자수)].
+    - 자유 기재 컬럼(FREE_TEXT_COLUMNS): mask_names_output 이 더 가릴 것이 남아 있으면 걸린다.
+    - 나머지 모든 글자 칸: '사람 말 뒤 이름' 규칙(find_names)과 KNOWN_NAMES.
+      (판정 문구 칸은 court_rights.validate_output 이 허용 목록으로 따로 본다.
+       '선순위임차인 인수' 같은 정해진 문구에 자유 기재란 규칙을 걸면 날마다 오탐으로 막힌다.)"""
     hits = []
     for col in df.columns:
+        finder = find_names_output if col in FREE_TEXT_COLUMNS else find_names
         # pandas 3 은 글자 컬럼이 object 가 아니라 str dtype 이라 dtype 으로 거르지 않고 값마다 본다.
         for idx, value in df[col].items():
-            for n in find_names(value):
-                hits.append((f"{label} 행 {idx} '{col}'", n))
+            where = f"{label} 행 {idx} '{col}'"
+            for n in finder(value):
+                hits.append((where, n))
+            if isinstance(value, str) and finder is not find_names_output:
+                hits += [(where, len(name)) for name in KNOWN_NAMES if name in value]
     return hits
 
 
