@@ -247,6 +247,20 @@ def mask_out(s):
                 spans.append(m.span(1))
         for a, b in reversed(spans):
             s = s[:a] + name_guard.MASK + s[b:]
+    return mask_known(s)
+
+
+# 공개 사이트에서 실제로 노출이 확인된 실명. 위 규칙이 놓쳐도 출력 직전에 반드시 가린다.
+KNOWN_NAMES = ("박봉식", "박주선", "방수덕", "염동열", "인민숙", "조동진", "최병무")
+
+
+def mask_known(s):
+    """확인된 실명 목록을 '○○○' 로 바꾼다. 규칙 판단 없이 문자열 치환만 한다."""
+    if not s:
+        return s
+    s = str(s)
+    for n in KNOWN_NAMES:
+        s = s.replace(n, "○○○")
     return s
 
 
