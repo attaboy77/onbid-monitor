@@ -143,6 +143,7 @@ def to_record(row):
         "rights": ", ".join(parts["rights"]),
         "other": " ".join(parts["other"]),
         "new": str(row.get("신규") or "") == "Y",
+        "hold": str(row.get("_보류") or ""),   # 계산 보류 사유 (onbid_telegram.hold_reasons)
     }
 
 
@@ -569,6 +570,8 @@ def render_detail(pid, section_title, row, stamp):
         flags.append(f'<span class="flag f-warn">{h(text(row.get("권리확인")))}</span>')
     if text(row.get("신규")) == "Y":
         flags.append('<span class="flag f-new">NEW</span>')
+    if text(row.get("_보류")):
+        flags.append(f'<span class="flag f-warn">계산 보류: {h(text(row.get("_보류")))}</span>')
 
     sections = "".join(
         f'<section class="card"><h2>{h(title)}</h2>' +
@@ -724,6 +727,9 @@ tr.risk2 td:first-child { box-shadow: inset 3px 0 var(--rights-text); }
 .new { color: var(--new); font-weight: 700; font-size: 11px; margin-left: 4px; }
 .warnN { color: var(--warn); font-weight: 700; }
 .empty { padding: 32px; text-align: center; color: var(--muted); }
+tr.holdhead td { background: var(--bg); color: var(--warn); font-weight: 700; padding-top: 14px; white-space: normal; }
+tr.held td { color: var(--muted); }
+.holdwhy { display: block; color: var(--warn); font-size: 12px; font-weight: 600; }
 .k { display: none; }
 
 @media (max-width: 760px) {
@@ -741,6 +747,7 @@ tr.risk2 td:first-child { box-shadow: inset 3px 0 var(--rights-text); }
   td.name, td.wide { grid-column: 1 / -1; max-width: none; min-width: 0; }
   td.name { margin-bottom: 4px; }
   td:empty, td.hideM { display: none; }
+  tr.holdhead { display: block; background: none; border: 0; padding: 8px 0 0; }
   .k { display: inline; color: var(--muted); font-size: 12px; margin-right: 6px; }
 }
 </style>
@@ -823,6 +830,7 @@ function cell(c, it) {
         (it.new ? `<span class="new">NEW</span>` : "") +
         (it.map ? `<a class="map" href="${esc(it.map)}" target="_blank" rel="noopener">🗺 지도</a>` : "") +
         `<span class="full">${esc(it.full)}</span>` +
+        (it.hold ? `<span class="holdwhy">계산 보류: ${esc(it.hold)}</span>` : "") +
         (it.case ? `<span class="case">${esc(it.case)} ` +
           `<button type="button" class="copy" data-copy="${esc(it.caseNo)}">번호 복사</button></span>` : "") + `</td>`;
     }
@@ -864,10 +872,16 @@ function renderBody() {
     (!state.onlyNew || it.new) &&
     (!q || [it.name, it.full, it.case, it.region, it.use].join(" ").toLowerCase().includes(q))
   ).sort(compare);
+  // 계산 보류(면적확인·층 정보 없음 등)는 정렬과 상관없이 맨 아래 따로 둔다. 순위에 섞이면 가짜 1위가 된다.
+  const ranked = rows.filter((it) => !it.hold), held = rows.filter((it) => it.hold);
   const tn = rows.filter((it) => it.riskTenant).length, rn = rows.filter((it) => it.riskRights).length;
-  $("count").textContent = `${rows.length}건 표시 (임차인 인수 ${tn}건 · 기타 인수권리 ${rn}건)`;
+  $("count").textContent = `${ranked.length}건 표시 (임차인 인수 ${tn}건 · 기타 인수권리 ${rn}건)` +
+    (held.length ? ` · 계산 보류 ${held.length}건 (맨 아래)` : "");
+  const tr = (it, extra) => `<tr class="${[it.riskTenant ? "risk" : it.riskRights ? "risk2" : "", extra].filter(Boolean).join(" ")}">${cols().map((c) => cell(c, it)).join("")}</tr>`;
   $("body").innerHTML = rows.length
-    ? rows.map((it) => `<tr class="${it.riskTenant ? "risk" : it.riskRights ? "risk2" : ""}">${cols().map((c) => cell(c, it)).join("")}</tr>`).join("")
+    ? ranked.map((it) => tr(it, "")).join("") +
+      (held.length ? `<tr class="holdhead"><td colspan="${cols().length}">계산 보류 ${held.length}건 — 순위 계산에서 뺀 물건 (사유는 물건마다 표시)</td></tr>` +
+        held.map((it) => tr(it, "held")).join("") : "")
     : `<tr><td class="empty" colspan="${cols().length}">조건에 맞는 물건이 없습니다.</td></tr>`;
 }
 

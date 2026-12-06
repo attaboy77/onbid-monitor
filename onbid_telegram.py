@@ -19,6 +19,8 @@
     - 경매 권리확인이 미검증(명세서 작성 전, 현황조사서만 봄)·미조회(명세서 작성 전이거나 아직 조회 안 함)인 물건은
       TOP 에 넣되 그 라벨을 붙인다.
     - 신규 물건은 🆕, 유찰 3회 이상은 ⚠ 로 표시한다.
+    - 계산 보류(면적확인·층 정보 없음 등, hold_reasons)는 TOP 에서 빼고 건수만 적는다.
+      웹페이지는 목록 맨 아래 '계산 보류' 구역에 사유와 함께 보인다.
 
 전송 실패(토큰 없음, 네트워크 오류, API 오류 등)는 경고만 남기고 항상 exit 0 으로
 끝난다. 알림 때문에 워크플로 전체가 실패하지 않도록 하기 위함이다.
@@ -129,6 +131,7 @@ def load_section(slug, stamp):
         if "전유평수" not in onbid.columns:
             onbid["전유평수"] = onbid["평수"]
         onbid["전유평수"] = onbid["전유평수"].fillna(onbid["평수"])
+        onbid["_면적확인"] = area_flags(onbid, slug)     # 중앙값은 출처별 그날 목록에서
         frames.append(onbid)
 
     court = read_csv(OUT_DIR / f"court_{slug}_{stamp}.csv")
@@ -140,6 +143,7 @@ def load_section(slug, stamp):
             warns = court["경고"].fillna("")
             court["_위험"] = warns.map(lambda w: any(k in w for k in INHERIT_RISK_WORDS))
         court["전유평수"] = court["평수"]   # 경매 목록의 면적은 집합건물이면 전유면적이다
+        court["_면적확인"] = area_flags(court, slug)
         frames.append(court)
 
     if not frames:
@@ -155,7 +159,54 @@ def load_section(slug, stamp):
     flags = source.map(risk_flags)
     df["_위험임차인"] = flags.map(lambda f: f[0]).astype(bool) & df["_위험"].astype(bool)
     df["_위험권리"] = flags.map(lambda f: f[1]).astype(bool) & df["_위험"].astype(bool)
+    df["_보류"] = hold_reasons(df, slug)
     return df
+
+
+# ---- 계산 보류 ----------------------------------------------------------------------
+# 순위를 매기면 오해를 부르는 물건은 순위에서 빼고 목록 맨 아래 '계산 보류' 구역에 사유와 함께 보인다.
+#   - 면적확인: 평당 감정가가 그날 목록 중앙값의 1/10 미만 (onbid_collect2.area_check_flags, 상가만).
+#     매각 대상은 일부인데 면적이 건물 전체로 잡혀 평당필요월세가 터무니없이 낮아진 경우. 층을 고쳐
+#     넣어도 가짜 1위가 되므로 순위에 넣지 않는다.
+#   - 순위 값 없음: 물건명에 층이 없어 1층환산을 못 하거나(상가) 면적이 없어 평당 값을 못 내는 경우.
+#     예전에는 정렬 맨 뒤로 조용히 밀려 순위에서 사라진 것처럼 보였다.
+HOLD_AREA = "건물 전체 면적으로 보임 — 매각 대상 면적 확인 필요"
+HOLD_NO_FLOOR = "층 정보 없음 — 1층환산 계산 불가"
+HOLD_NO_AREA = "면적 정보 없음 — 평당필요월세 계산 불가"
+
+
+def section_floor_coef(slug):
+    from onbid_collect2 import CATEGORIES
+    return next((c["floor_coef"] for c in CATEGORIES if c["slug"] == slug), False)
+
+
+def area_flags(frame, slug):
+    """저장된 '면적확인' 컬럼. 그 컬럼이 없는 옛 CSV 는 그 파일(그날 목록)로 다시 계산한다."""
+    if not section_floor_coef(slug):
+        return pd.Series("", index=frame.index, dtype=object)
+    if "면적확인" in frame.columns:
+        return frame["면적확인"].fillna("").astype(str)
+    from onbid_collect2 import area_check_flags
+    return area_check_flags(frame)
+
+
+def hold_reasons(df, slug):
+    """물건마다 계산 보류 사유 (보류가 아니면 '')."""
+    rank_col = next(rc for s, _, rc, _ in SECTIONS if s == slug)
+    area = df["_면적확인"] if "_면적확인" in df.columns else pd.Series("", index=df.index)
+
+    def reason(i):
+        out = []
+        if area.get(i) == "Y":
+            out.append(HOLD_AREA)
+        if is_missing(df.at[i, rank_col]) if rank_col in df.columns else True:
+            if is_missing(df.at[i, "평당필요월세"]) if "평당필요월세" in df.columns else True:
+                out.append(HOLD_NO_AREA)
+            elif rank_col.startswith("1층환산"):
+                out.append(HOLD_NO_FLOOR)
+        return " · ".join(out)
+
+    return pd.Series([reason(i) for i in df.index], index=df.index, dtype=object)
 
 
 # ---------------------------------------------------------------------------
@@ -460,7 +511,8 @@ def build_message(stamp, expected=None):
 
         counts = df["출처"].value_counts()
         new_n = int((df.get("신규", pd.Series(dtype=str)).fillna("") == "Y").sum())
-        safe = df[~df["_위험"]].sort_values(rank_col, na_position="last")
+        held = df["_보류"] != ""
+        safe = df[~df["_위험"] & ~held].sort_values(rank_col, na_position="last")
         top = safe.head(TOP_N)
         tenant_n, rights_n = int(df["_위험임차인"].sum()), int(df["_위험권리"].sum())
         both_n = int((df["_위험임차인"] & df["_위험권리"]).sum())
@@ -470,6 +522,7 @@ def build_message(stamp, expected=None):
             f"공매 {counts.get('공매', 0)} · 경매 {counts.get('경매', 0)} · 신규 {new_n}건\n"
             f"제외: 임차인 인수 {tenant_n}건 · 기타 인수권리 {rights_n}건"
             + (f" (둘 다 {both_n}건)" if both_n else "")
+            + (f" · 계산 보류 {int(held.sum())}건 (웹페이지 맨 아래)" if held.any() else "")
         )
         for rank, (_, row) in enumerate(top.iterrows(), 1):
             parts.append(format_item(rank, row, rank_label, rank_col))

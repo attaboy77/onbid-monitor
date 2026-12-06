@@ -124,6 +124,13 @@ FLOOR_COEF = {1: 1.0, 2: 0.55, 3: 0.45}
 FLOOR_COEF_HIGH = 0.4   # 4층 이상
 FLOOR_COEF_BASEMENT = 0.45
 
+# 면적 신뢰도. 평당 감정가(감정가 / 평수)가 그날 목록 중앙값의 이 비율보다 낮으면 '면적확인'.
+# 매각 대상이 일부(한 층·한 호)인데 면적은 건물 전체가 잡힌 물건을 거른다. 이런 물건은 평당필요월세가
+# 터무니없이 낮아져 가짜 1위가 된다. 임계는 고정값이 아니라 그날 데이터에서 계산한다.
+# 1/10: 2026-12-06 상가(중앙값 2,462만원/평)에서 신당동 217-1(0.4만)·양지직매상가(30.5만)는 걸리고
+#       풀향기주택(309만, 면적은 맞음)은 걸리지 않는 비율. 상가(층별계수를 쓰는 목록)에만 적용한다.
+AREA_CHECK_RATIO = 0.1
+
 # --- 수익률 역산 가정 ---------------------------------------------------------
 TARGET_YIELD = 0.06          # 목표 수익률
 ASSUMED_WIN_RATE = 0.70      # 낙찰가 / 감정가 가정치
@@ -245,7 +252,9 @@ def collect_region(params):
 _LEAD = r"(?:(?<=제)|(?<=지상)|(?<![가-힣A-Za-z]))"
 BASEMENT_FLOOR_RE = re.compile(_LEAD + r"(?:지하|지|비|B)\s*(\d+)\s*층")
 BASEMENT_MARK_RE = re.compile(_LEAD + r"(?:지하?층|비층|(?:비|B)-?\d+호)")
-FLOOR_RE = re.compile(_LEAD + r"(\d+)\s*층")
+# 지상층은 한글 바로 뒤에 붙어도 읽는다 ('양지직매상가1층', '상가동 에이2층6호'). 지하 표기는 위에서 먼저 걸러지므로
+# '지1층'·'비1층' 이 여기로 오지 않는다. 숫자 중간에서 시작하지 않도록 앞자리가 숫자인 경우만 막는다.
+FLOOR_RE = re.compile(r"(?<!\d)(\d+)\s*층")
 HO_RE = re.compile(r"(?<!\d)(\d{3,4})호")
 
 
@@ -275,6 +284,16 @@ def floor_coefficient(floor, is_basement):
         return None
     floor = int(floor)
     return FLOOR_COEF.get(floor, FLOOR_COEF_HIGH)
+
+
+def area_check_flags(df, appraisal_col="감정가", ratio=AREA_CHECK_RATIO):
+    """'면적확인' 컬럼 값('Y'/''). 평당 감정가가 이 목록 중앙값 × ratio 보다 낮으면 'Y'."""
+    if df.empty or appraisal_col not in df.columns or "평수" not in df.columns:
+        return pd.Series("", index=df.index, dtype=object)
+    py = pd.to_numeric(df["평수"], errors="coerce")
+    per_py = pd.to_numeric(df[appraisal_col], errors="coerce") / py.where(py > 0)
+    threshold = per_py.median() * ratio
+    return (per_py < threshold).map({True: "Y", False: ""})
 
 
 def assumed_bid_price(appraisal, min_price=None):
@@ -322,10 +341,12 @@ def add_rent_columns(df, appraisal_col, category, min_price_col=None):
             floor_coefficient(f, b) for f, b in zip(df["층"], df["지하여부"])
         ]
         df["1층환산 평당필요월세"] = (df["평당필요월세"] / df["층별계수"]).round(-2)
+        df["면적확인"] = area_check_flags(df, appraisal_col)
     else:
         # 컬럼은 남겨 두어 상가 CSV와 구조를 맞춘다.
         df["층별계수"] = None
         df["1층환산 평당필요월세"] = None
+        df["면적확인"] = ""
 
 
 def sort_column(category):
