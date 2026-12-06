@@ -130,6 +130,11 @@ FLOOR_COEF_BASEMENT = 0.45
 # 1/10: 2026-12-06 상가(중앙값 2,462만원/평)에서 신당동 217-1(0.4만)·양지직매상가(30.5만)는 걸리고
 #       풀향기주택(309만, 면적은 맞음)은 걸리지 않는 비율. 상가(층별계수를 쓰는 목록)에만 적용한다.
 AREA_CHECK_RATIO = 0.1
+# 그리고 평수가 이보다 커야 한다 (둘 다 만족할 때만 'Y'). 면적 오류는 건물 전체 면적이 들어와 평수가 과대한
+# 경우다. 중앙값은 그날 목록에 따라 움직여서, 싼 지하 물건이 많은 날은 임계가 내려가 멀쩡한 소형 물건에
+# '건물 전체 면적으로 보임' 이 붙을 수 있다. 평수 조건은 날짜와 무관하게 그것을 막는다.
+# 2026-12-06 상가에서 100평 초과는 신당동 217-1(3,134평)·양지직매상가1층(1,042평) 둘뿐이고 둘 다 면적 오류.
+AREA_CHECK_MIN_PY = 100
 
 # --- 수익률 역산 가정 ---------------------------------------------------------
 TARGET_YIELD = 0.06          # 목표 수익률
@@ -286,14 +291,14 @@ def floor_coefficient(floor, is_basement):
     return FLOOR_COEF.get(floor, FLOOR_COEF_HIGH)
 
 
-def area_check_flags(df, appraisal_col="감정가", ratio=AREA_CHECK_RATIO):
-    """'면적확인' 컬럼 값('Y'/''). 평당 감정가가 이 목록 중앙값 × ratio 보다 낮으면 'Y'."""
+def area_check_flags(df, appraisal_col="감정가", ratio=AREA_CHECK_RATIO, min_py=AREA_CHECK_MIN_PY):
+    """'면적확인' 컬럼 값('Y'/''). 평당 감정가가 이 목록 중앙값 × ratio 보다 낮고 평수가 min_py 보다 크면 'Y'."""
     if df.empty or appraisal_col not in df.columns or "평수" not in df.columns:
         return pd.Series("", index=df.index, dtype=object)
     py = pd.to_numeric(df["평수"], errors="coerce")
     per_py = pd.to_numeric(df[appraisal_col], errors="coerce") / py.where(py > 0)
     threshold = per_py.median() * ratio
-    return (per_py < threshold).map({True: "Y", False: ""})
+    return ((per_py < threshold) & (py > min_py)).map({True: "Y", False: ""})
 
 
 def assumed_bid_price(appraisal, min_price=None):
