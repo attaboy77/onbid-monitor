@@ -16,6 +16,9 @@ site/index.html 한 장으로 만든다. 데이터는 HTML 안에 JSON으로 박
       토지이음·정부24 건축물대장·인터넷등기소·원본). 파라미터를 못 받는 사이트는 복사할 주소를 같이 보여준다.
       경매 물건은 여기에 임차인현황(명세서 점유자 표, 이름 없음)·매각물건명세서 요약·건축물현황(층별 면적)을
       더한다. 앞의 둘은 court_rights 의 두 캐시(권리분석·물건 상세)에서, 건축물현황은 CSV '건물현황' 에서 읽는다.
+    - 사진 (photos.py 의 photo_cache/): 목록은 물건명 왼쪽에 160x120 썸네일 (없으면 빈 자리),
+      상세는 480px 사진 격자 + 누르면 크게 보기. 빌드할 때 쓰는 사진만 site/photos/<해시>/ 로 복사한다.
+      경매 사진은 사건 단위라 상세에 '같은 사건의 사진' 안내를 단다.
     - 물건명 옆 '🗺 지도': 카카오맵 주소 검색 (onbid_telegram.map_link, 주소를 못 뽑으면 생략)
     - 물건명 옆 '원본↗': 공매는 온비드 물건 상세, 경매는 법원경매 경매사건검색 화면
       (법원경매는 물건별 고정 주소가 없다. onbid_telegram.COURT_CASE_SEARCH_URL 참고.
@@ -30,6 +33,7 @@ site/index.html 한 장으로 만든다. 데이터는 HTML 안에 JSON으로 박
 import hashlib
 import json
 import re
+import shutil
 import sys
 from html import escape
 from pathlib import Path
@@ -38,6 +42,7 @@ from urllib.parse import quote
 import pandas as pd
 
 import name_guard
+import photos
 from court_collect import building_rows
 from court_rights import CACHE_PATH as RIGHTS_CACHE_PATH, DETAIL_CACHE_PATH, item_key, spec_key
 from onbid_telegram import (
@@ -67,6 +72,7 @@ except (AttributeError, ValueError):
 
 SITE_DIR = Path(__file__).parent / "site"
 ITEMS_DIR = SITE_DIR / "items"      # 물건별 상세 페이지. 빌드마다 지우고 새로 만든다
+PHOTOS_SITE_DIR = SITE_DIR / "photos"   # 그날 페이지에 나오는 물건의 사진만. 빌드마다 지우고 새로 복사한다
 
 
 def num(v):
@@ -144,6 +150,7 @@ def to_record(row):
         "other": " ".join(parts["other"]),
         "new": str(row.get("신규") or "") == "Y",
         "hold": str(row.get("_보류") or ""),   # 계산 보류 사유 (onbid_telegram.hold_reasons)
+        "thumb": (row.get("_사진") or {}).get("thumb", ""),
     }
 
 
@@ -161,6 +168,81 @@ def page_id(row, used):
     return pid
 
 
+_PHOTO_CACHE = {"codes": None, "sets": {}}
+
+
+def photo_source(row):
+    """물건의 사진 캐시 디렉터리 (photos.py). 경매는 사건 단위라 같은 사건의 물건들이 같은 디렉터리를 쓴다."""
+    if row["출처"] == "경매":
+        if _PHOTO_CACHE["codes"] is None:
+            _PHOTO_CACHE["codes"] = photos.cached_court_codes()
+        code = _PHOTO_CACHE["codes"].get(text(row.get("법원")))
+        case = text(row.get("사건번호"))
+        return photos.court_dir(code, case) if code and case else None
+    mng = text(row.get("물건관리번호"))
+    return photos.onbid_dir(mng) if mng else None
+
+
+def photo_set(row):
+    """사진을 site/photos/<해시>/ 로 복사하고 {"thumb", "full": [...], "case": 사건 단위?} 를 돌려준다.
+    경로는 site/ 기준. 사진이 없으면 None. 사진이 없거나 읽지 못해도 빌드는 계속한다."""
+    src = photo_source(row)
+    if src is None or not photos.has_photos(src):
+        return None
+    if src in _PHOTO_CACHE["sets"]:
+        return _PHOTO_CACHE["sets"][src]
+    result = None
+    try:
+        meta = json.loads((src / "meta.json").read_text(encoding="utf-8"))
+        files = sorted(src.glob("[0-9][0-9].webp"))
+        if files:
+            # 디렉터리 이름(법원코드_사건번호)에 한글이 있어 주소에는 해시를 쓴다
+            name = hashlib.sha1(f"{src.parent.name}/{src.name}".encode()).hexdigest()[:12]
+            dst = PHOTOS_SITE_DIR / name
+            dst.mkdir(parents=True, exist_ok=True)
+            thumb = src / "thumb.webp"
+            for f in files + ([thumb] if thumb.exists() else []):
+                shutil.copyfile(f, dst / f.name)
+            result = {
+                "thumb": f"photos/{name}/thumb.webp" if thumb.exists() else "",
+                "full": [f"photos/{name}/{f.name}" for f in files],
+                "case": meta.get("scope") == "case",
+            }
+    except (OSError, ValueError) as exc:
+        print(f"! 사진 복사 실패 {src.name} ({type(exc).__name__})")
+    _PHOTO_CACHE["sets"][src] = result
+    return result
+
+
+def clear_site_photos():
+    """지난 빌드의 사진을 지운다. write_details 와 같은 이유로 파일만 지우고 빈 폴더는 지울 수 있을 때만."""
+    if not PHOTOS_SITE_DIR.exists():
+        return
+    for f in PHOTOS_SITE_DIR.rglob("*"):
+        if f.is_file():
+            f.unlink()
+    for d in sorted(PHOTOS_SITE_DIR.glob("*"), reverse=True):
+        try:
+            d.rmdir()
+        except OSError:
+            pass
+
+
+def photo_section(row):
+    """상세 페이지 사진 격자. 사진이 없으면 빈 문자열."""
+    ps = row.get("_사진")
+    if not ps:
+        return ""
+    h = escape
+    note = ('<p class="hint photo-note">같은 사건의 사진입니다. 다른 물건 사진이 섞여 있을 수 있습니다.</p>'
+            if ps["case"] else "")
+    imgs = "".join(
+        f'<button type="button" class="ph" data-i="{i}"><img src="../{h(u, quote=True)}" alt="사진 {i + 1}" loading="lazy"></button>'
+        for i, u in enumerate(ps["full"])
+    )
+    return f'<section class="card"><h2>사진 <small>{len(ps["full"])}장</small></h2>{note}<div class="photos">{imgs}</div></section>'
+
+
 def build_data(stamp):
     """(목록 페이지용 데이터, [(상세 페이지 id, 섹션 제목, 원본 행)]) 를 만든다."""
     data = {"stamp": stamp, "sections": []}
@@ -171,6 +253,7 @@ def build_data(stamp):
         for _, r in ([] if df.empty else df.iterrows()):
             r = r.copy()
             r["_page"] = page_id(r, used)
+            r["_사진"] = photo_set(r)
             records.append(to_record(r))
             details.append((r["_page"], title, r))
         data["sections"].append({
@@ -594,6 +677,7 @@ def render_detail(pid, section_title, row, stamp):
             .replace("__SECTION__", h(section_title))
             .replace("__FULL__", h(text(row.get("물건명"))))
             .replace("__FLAGS__", "".join(flags))
+            .replace("__PHOTOS__", photo_section(row))
             .replace("__SECTIONS__", sections)
             .replace("__LINKS__", links)
             .replace("__STAMP__", h(stamp)))
@@ -620,6 +704,7 @@ def main():
 
     CACHES["rights"] = load_json(RIGHTS_CACHE_PATH)
     CACHES["detail"] = load_json(DETAIL_CACHE_PATH)
+    clear_site_photos()
     data, details = build_data(stamp)
     note = ""
     # 날짜를 지정하지 않았는데 최신 날짜 수집이 통째로 비었으면(온비드 0건 + 경매 수집 실패 등)
@@ -647,7 +732,8 @@ def main():
     # robots.txt 가 무시되므로, HTML 의 noindex 메타 태그가 실제로 막는 역할을 한다.
     (SITE_DIR / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
     counts = ", ".join(f"{s['title']} {len(s['items'])}건" for s in data["sections"])
-    print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개")
+    with_photo = sum(1 for _, _, r in details if r.get("_사진"))
+    print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개 (사진 있는 물건 {with_photo})")
 
 
 TEMPLATE = r"""<!doctype html>
@@ -706,7 +792,12 @@ th:hover { color: var(--text); }
 th[aria-sort="ascending"]::after { content: " ▲"; }
 th[aria-sort="descending"]::after { content: " ▼"; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
-td.name { white-space: normal; min-width: 220px; max-width: 340px; }
+td.name { white-space: normal; min-width: 390px; max-width: 520px; }
+.nm { display: flex; gap: 10px; align-items: flex-start; }
+.nm > div { min-width: 0; }
+.th { flex: 0 0 160px; width: 160px; height: 120px; border-radius: 6px; overflow: hidden; background: var(--bg); }
+.th img { display: block; width: 160px; height: 120px; object-fit: cover; }
+span.th { background: none; }
 td.name a { color: var(--accent); font-weight: 600; text-decoration: none; }
 td.name a:hover { text-decoration: underline; }
 .full, .case { display: block; color: var(--muted); font-size: 12px; }
@@ -746,6 +837,9 @@ tr.held td { color: var(--muted); }
   td { border: 0; padding: 2px 0; white-space: normal; text-align: left !important; }
   td.name, td.wide { grid-column: 1 / -1; max-width: none; min-width: 0; }
   td.name { margin-bottom: 4px; }
+  .th { flex-basis: 120px; width: 120px; height: 90px; }
+  .th img { width: 120px; height: 90px; }
+  span.th { display: none; }
   td:empty, td.hideM { display: none; }
   tr.holdhead { display: block; background: none; border: 0; padding: 8px 0 0; }
   .k { display: inline; color: var(--muted); font-size: 12px; margin-right: 6px; }
@@ -826,13 +920,17 @@ function cell(c, it) {
     case "name": {
       const title = `<a href="${esc(it.page)}">${esc(it.name)}</a>` +
         (it.link ? `<a class="map" href="${esc(it.link)}" target="_blank" rel="noopener">원본↗</a>` : "");
-      return `<td class="name"><span class="badge b-${esc(it.src)}">${esc(it.src)}</span>${title}` +
+      // 썸네일은 물건명 왼쪽. 사진이 없으면 같은 크기의 빈 자리를 둬서 줄을 맞춘다
+      const th = it.thumb
+        ? `<a class="th" href="${esc(it.page)}" tabindex="-1" aria-hidden="true"><img src="${esc(it.thumb)}" alt="" width="160" height="120" loading="lazy"></a>`
+        : `<span class="th"></span>`;
+      return `<td class="name"><div class="nm">${th}<div><span class="badge b-${esc(it.src)}">${esc(it.src)}</span>${title}` +
         (it.new ? `<span class="new">NEW</span>` : "") +
         (it.map ? `<a class="map" href="${esc(it.map)}" target="_blank" rel="noopener">🗺 지도</a>` : "") +
         `<span class="full">${esc(it.full)}</span>` +
         (it.hold ? `<span class="holdwhy">계산 보류: ${esc(it.hold)}</span>` : "") +
         (it.case ? `<span class="case">${esc(it.case)} ` +
-          `<button type="button" class="copy" data-copy="${esc(it.caseNo)}">번호 복사</button></span>` : "") + `</td>`;
+          `<button type="button" class="copy" data-copy="${esc(it.caseNo)}">번호 복사</button></span>` : "") + `</div></div></td>`;
     }
     case "src": return `<td class="hideM">${esc(it.src)}</td>`;
     case "floorN": return `<td class="n">${k}${esc(it.floor)}</td>`;
@@ -1003,6 +1101,21 @@ table.t th { color: var(--muted); font-size: 12px; font-weight: 600; }
 table.bldg td:nth-child(2), table.bldg td:nth-child(3), table.tenants td:nth-child(3) { text-align: right; }
 .bdesc { margin: 0 0 6px; color: var(--muted); }
 .card p.hint { margin: 8px 0 0; }
+.card h2 small { color: var(--muted); font-weight: 400; font-size: 12px; }
+.card p.photo-note { margin: -4px 0 8px; }
+.photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
+.ph { padding: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg);
+  cursor: zoom-in; display: flex; align-items: center; justify-content: center; aspect-ratio: 4 / 3; }
+.ph img { display: block; max-width: 100%; max-height: 100%; }
+.lb { position: fixed; inset: 0; background: rgba(0, 0, 0, .88); display: none; align-items: center;
+  justify-content: center; z-index: 10; }
+.lb.on { display: flex; }
+.lb img { width: auto; height: auto; max-width: 94vw; max-height: 86vh; min-width: min(94vw, 720px);
+  object-fit: contain; cursor: zoom-out; }
+.lb button { position: absolute; background: rgba(255, 255, 255, .14); color: #fff; border: 0; border-radius: 6px;
+  font: 600 22px/1 sans-serif; padding: 10px 14px; cursor: pointer; }
+.lb .x { top: 12px; right: 12px; } .lb .pv { left: 12px; } .lb .nx { right: 12px; }
+.lb .no { position: absolute; bottom: 14px; color: #ddd; font-size: 13px; }
 @media (max-width: 860px) {
   .layout { grid-template-columns: 1fr; }
   aside { position: static; }
@@ -1017,11 +1130,41 @@ table.bldg td:nth-child(2), table.bldg td:nth-child(3), table.tenants td:nth-chi
   <p class="full">__FULL__</p>
   <div class="meta">__SECTION__ · 수집일 __STAMP__</div>
   <div class="layout">
-    <main>__SECTIONS__</main>
+    <main>__PHOTOS____SECTIONS__</main>
     <aside class="card"><h2>외부 링크</h2><ul>__LINKS__</ul></aside>
   </div>
 </div>
+<div class="lb" id="lb" role="dialog" aria-label="사진 크게 보기"><img alt=""><button type="button" class="x" aria-label="닫기">✕</button><button type="button" class="pv" aria-label="이전">‹</button><button type="button" class="nx" aria-label="다음">›</button><span class="no"></span></div>
 <script>
+// 사진 크게 보기: 누르면 열고, 좌우 버튼·화살표 키로 넘기고, Esc·바깥·사진을 누르면 닫는다.
+(() => {
+  const lb = document.getElementById("lb"), big = lb.querySelector("img"), no = lb.querySelector(".no");
+  const srcs = [...document.querySelectorAll(".ph img")].map((im) => im.src);
+  let cur = 0;
+  const show = (i) => {
+    cur = (i + srcs.length) % srcs.length;
+    big.src = srcs[cur];
+    no.textContent = `${cur + 1} / ${srcs.length}`;
+    lb.querySelector(".pv").hidden = lb.querySelector(".nx").hidden = srcs.length < 2;
+    lb.classList.add("on");
+  };
+  const close = () => lb.classList.remove("on");
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest(".ph");
+    if (b) show(+b.dataset.i);
+  });
+  lb.addEventListener("click", (e) => {
+    if (e.target.closest(".pv")) show(cur - 1);
+    else if (e.target.closest(".nx")) show(cur + 1);
+    else close();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!lb.classList.contains("on")) return;
+    if (e.key === "Escape") close();
+    else if (e.key === "ArrowLeft") show(cur - 1);
+    else if (e.key === "ArrowRight") show(cur + 1);
+  });
+})();
 // 목록에서 들어왔으면 뒤로 가기로 돌아가 탭·필터·정렬을 유지한다.
 document.getElementById("back").addEventListener("click", (e) => {
   try {
