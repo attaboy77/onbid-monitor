@@ -792,9 +792,10 @@ th:hover { color: var(--text); }
 th[aria-sort="ascending"]::after { content: " ▲"; }
 th[aria-sort="descending"]::after { content: " ▼"; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
-td.name { white-space: normal; min-width: 390px; max-width: 520px; }
+td.name { white-space: normal; min-width: 480px; max-width: 600px; }
 .nm { display: flex; gap: 10px; align-items: flex-start; }
-.nm > div { min-width: 0; }
+/* 한글 물건명이 단어 중간에서 끊기지 않게 (띄어쓰기에서만 줄바꿈). 띄어쓰기 없이 칸보다 긴 덩어리만 넘칠 때 끊는다 */
+.nm > div { min-width: 0; word-break: keep-all; overflow-wrap: break-word; }
 .th { flex: 0 0 160px; width: 160px; height: 120px; border-radius: 6px; overflow: hidden; background: var(--bg); }
 .th img { display: block; width: 160px; height: 120px; object-fit: cover; }
 span.th { background: none; }
