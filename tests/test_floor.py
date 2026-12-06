@@ -1,0 +1,43 @@
+"""층 파싱(extract_floor) 단위 시험. 온비드·법원경매가 같은 함수를 쓴다.
+
+    python -m pytest tests/test_floor.py     또는     python tests/test_floor.py
+"""
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from onbid_collect2 import extract_floor  # noqa: E402
+
+# (물건명, 기대 (층, 지하여부))
+CASES = [
+    # '비' 가 지하 표시인데 지상층으로 계산되던 것 (2026-12-06)
+    ("서대문구 홍제동 192-29 비1층비101호", (1, "Y")),
+    ("종로구 광화문오피시아빌딩 비층106호", (None, "Y")),
+    ("종로구 광화문오피시아빌딩 비층107호", (None, "Y")),
+    # '비동' 은 B동(건물 이름)이지 지하가 아니다
+    ("야긴하이빌 비동 5층501호", (5, "")),
+    ("한성네오빌 비동 3층302호", (3, "")),
+    ("파로스프라자 비동 지1층비25호", (1, "Y")),   # 지1층 때문에 지하
+]
+
+
+def run():
+    failed = []
+    for text, want in CASES:
+        got = extract_floor(text)
+        if got != want:
+            failed.append((text, want, got))
+    return failed
+
+
+def test_extract_floor():
+    failed = run()
+    assert not failed, failed
+
+
+if __name__ == "__main__":
+    failed = run()
+    for text, want, got in failed:
+        print(f"실패: {text!r} 기대 {want} 실제 {got}")
+    print(f"{len(CASES)}개 중 {len(CASES) - len(failed)}개 통과")
+    sys.exit(1 if failed else 0)
