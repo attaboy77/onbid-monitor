@@ -560,6 +560,11 @@ class CourtClient:
         self.request("GET", f"{CA}/index.on?w2xPath=/pgj/ui/pgj100/PGJ151F00.xml", headers={"User-Agent": UA})
         lst = self.ca_post("pgj002/selectCortOfcLst.on", {"cortExecrOfcDvsCd": "00079B"}, "")
         self.court_codes = {c["name"]: c["code"] for c in lst["cortOfcLst"]}
+        try:        # photos.maintain 이 접속 없이 CSV 의 법원 이름을 사진 디렉터리로 바꾸는 데 쓴다
+            import photos
+            photos.remember_court_codes(self.court_codes)
+        except Exception:
+            pass
 
     def request(self, method, url, **kwargs):
         """서버가 연속 요청 중 연결을 끊는 일이 잦아서 연결 오류만 몇 번 다시 시도한다."""
@@ -581,9 +586,16 @@ class CourtClient:
         return data
 
     def detail(self, code, case_no, item_no):
-        return self.ca_post("pgj15B/selectAuctnCsSrchRslt.on", {"dma_srchGdsDtlSrch": {
+        result = self.ca_post("pgj15B/selectAuctnCsSrchRslt.on", {"dma_srchGdsDtlSrch": {
             "csNo": case_no, "cortOfcCd": code, "dspslGdsSeq": str(item_no), "pgmId": "PGJ151F01", "srchInfo": {},
         }}, "mf_wfm_mainFrame_sbm_selectGdsDtlSrchDtlInfo")["dma_result"]
+        # 같은 응답의 csPicLst(사진)를 사진 캐시에 남긴다. 추가 호출은 없고, 실패해도 상세 조회는 그대로 쓴다.
+        try:
+            import photos
+            photos.save_court_photos(code, case_no, result)
+        except Exception as exc:
+            print(f"    ! 사진 저장 실패 {case_no} ({type(exc).__name__})")
+        return result
 
     def survey(self, code, case_no):
         return self.ca_post("pgj15B/selectCurstExmndc.on", {"dma_srchCurstExmn": {

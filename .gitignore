@@ -19,3 +19,6 @@ site/
 
 # 이름 가림 시험 문장 (실명 포함, 절대 커밋 금지)
 tests/*.local.txt
+
+# 물건 사진 캐시 (GitHub Actions 캐시로만 넘긴다. 절대 커밋 금지 - git 이력에 남으면 지울 수 없다)
+photo_cache/

@@ -324,7 +324,9 @@ def item_floor(main):
 # 캐시 키는 '법원|사건번호|물건번호' (이름이 들어가지 않는다). 항목 형식·다시 받는 조건은
 # court_rights.detail_entry / detail_due, 저장 전 검사는 court_rights.validate_detail_cache.
 DETAIL_CACHE_KEEP_DAYS = 60
-DETAIL_FETCH_MAX = 150        # 한 번에 새로 받을 최대 건수 (첫 실행 230건 남짓 → 이틀에 나눠 받음, 이후 하루 10~40건)
+DETAIL_FETCH_MAX = 200        # 한 번에 새로 받을 최대 건수. 2026-12 에 150 → 200 (사진이 없는 사건을 며칠에 걸쳐 채운다)
+# 사진(photos.py)은 같은 상세 응답에서 꺼낸다. 사진이 아직 없는 사건은 사건마다 물건 하나를 골라
+# 상세가 '받을 때'가 아니어도 먼저 받는다. 한 번에 몰아 받지 않고 위 상한 안에서 하루씩 채운다.
 DETAIL_FAIL_STOP = 5          # 연속 실패가 이만큼이면 남은 조회를 그만둔다
 NUM_RE = re.compile(r"[\d,]+(?:\.\d+)?")
 
@@ -368,12 +370,37 @@ def fill_details(df):
     keys = [item_key(r) for _, r in df.iterrows()]
     sales = [sale_of(r) for _, r in df.iterrows()]
     # 매각기일이 가까운 것부터 (한도에 걸려도 곧 입찰할 물건이 먼저 채워진다)
-    need = sorted((s, i) for i, k, s in zip(df.index, keys, sales) if detail_due(cache.get(k), s, today))
+    due = sorted((s, i) for i, k, s in zip(df.index, keys, sales) if detail_due(cache.get(k), s, today))
+
+    # 사진이 아직 없는 사건: 사건마다 물건 하나. 이것을 먼저 받고, 그다음 상세가 받을 때가 된 물건.
+    photo_need = []
+    client = None
+    try:
+        import photos
+        codes = photos.cached_court_codes()
+        if not codes:
+            client = CourtClient()
+            codes = client.court_codes
+        seen_cases = set()
+        for i, s in sorted(zip(df.index, sales), key=lambda t: t[1]):
+            row = df.loc[i]
+            code = codes.get(str(row["법원"]).strip())
+            case = (code, str(row["사건번호"]))
+            if not code or case in seen_cases:
+                continue
+            seen_cases.add(case)
+            if not photos.has_photos(photos.court_dir(*case)):
+                photo_need.append((s, i))
+    except Exception as exc:
+        print(f"  ! 사진 없는 사건 확인 실패, 상세만 받습니다: {type(exc).__name__}")
+    in_photo = {i for _, i in photo_need}
+    need = photo_need + [(s, i) for s, i in due if i not in in_photo]
 
     if need:
-        print(f"  물건 상세 조회: {len(need)}건 대상, 이번에 최대 {DETAIL_FETCH_MAX}건 (캐시 {len(cache)}건)")
+        print(f"  물건 상세 조회: {len(need)}건 대상 (사진 없는 사건 {len(photo_need)} · 상세 받을 때 {len(due)}), "
+              f"이번에 최대 {DETAIL_FETCH_MAX}건 (캐시 {len(cache)}건)")
         try:
-            client = CourtClient()
+            client = client or CourtClient()
         except Exception as exc:
             print(f"  ! 상세 조회용 접속 실패, 건너뜁니다: {type(exc).__name__}")
             need = []

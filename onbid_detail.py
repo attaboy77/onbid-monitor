@@ -259,6 +259,15 @@ def build_detail_columns(cltr_mng_nos):
 
         streak = 0
 
+        # 사진(potoUrlList 외부 URL)을 받아 사진 캐시에 남긴다. 이미 받은 물건은 건너뛴다. 실패해도 상세는 그대로.
+        try:
+            import photos
+            got = photos.save_onbid_photos(mng_no, item)
+            if got is not None:
+                print(f"    사진 {got}장")
+        except Exception as exc:
+            print(f"    ! 사진 저장 실패 ({type(exc).__name__})")
+
         area_text, exclusive_area = summarize_sqms(item.get("sqmsList"))
         lease_text, grtee, rent, mvin, cfmtn = summarize_lease(item.get("leasInfList"))
         rgst_text, rgst_kinds = summarize_registry(item.get("rgstPrmrInfList"))
