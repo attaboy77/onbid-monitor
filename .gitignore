@@ -1,0 +1,21 @@
+# 인증키 / 환경설정 (절대 커밋 금지)
+.env
+.env.*
+!.env.example
+
+# 파이썬
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# GitHub Pages 산출물 (워크플로에서 매번 새로 만든다)
+site/
+
+# 이름 가림 시험 문장 (실명 포함, 절대 커밋 금지)
+tests/*.local.txt
