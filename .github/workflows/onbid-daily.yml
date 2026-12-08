@@ -19,9 +19,15 @@ jobs:
   collect:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      site_ready: ${{ steps.upload.outcome == 'success' }}
     steps:
       - name: 저장소 체크아웃
         uses: actions/checkout@v7
+        with:
+          # concurrency 로 앞 실행을 기다린 뒤에도 기본값(github.sha)은 '실행이 만들어진 시점'의 커밋이라
+          # 앞 실행이 푸시한 데이터가 빠진 채 시작한다. 브랜치 최신 커밋에서 시작해야 같은 날 파일끼리 충돌하지 않는다.
+          ref: ${{ github.ref }}
 
       - name: Python 설정
         uses: actions/setup-python@v7
@@ -103,24 +109,45 @@ jobs:
       - name: 이름 검사 (name_guard.py)
         # 그날 court CSV 전체와 권리분석 캐시에 사람 이름처럼 보이는 문자열이 있으면 실패시켜
         # 커밋·배포를 막는다. continue-on-error 를 걸지 않는다.
+        id: name_guard
         run: python name_guard.py
 
       - name: 결과 커밋 & 푸시
+        # 다른 실행이 먼저 푸시해 거부되면 pull --rebase 후 다시 푸시한다 (최대 3회).
+        # rebase 가 충돌하면 되돌리고 그 시도를 실패로 센다. 3회 모두 실패하면 이 단계는 실패하지만
+        # 웹페이지 생성·배포는 아래 조건대로 계속 진행한다 (site/ 는 저장소에 커밋하지 않는다).
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/
           if git diff --cached --quiet; then
             echo "변경된 데이터가 없어 커밋을 건너뜁니다."
-          else
-            git commit -m "chore: 경매·공매 데이터 자동 수집 $(date -u +'%Y-%m-%d')"
-            git push
+            exit 0
           fi
+          git commit -m "chore: 경매·공매 데이터 자동 수집 $(date -u +'%Y-%m-%d')"
+          for i in 1 2 3; do
+            if git push; then
+              echo "푸시 성공 (시도 $i)"
+              exit 0
+            fi
+            echo "::warning::푸시 거부 (시도 $i/3) — pull --rebase 후 다시 시도합니다."
+            if ! git pull --rebase; then
+              echo "::warning::rebase 충돌 — 되돌립니다."
+              git rebase --abort || true
+            fi
+            sleep $((i * 5))
+          done
+          echo "::error::푸시를 3회 시도했지만 실패했습니다."
+          exit 1
 
       - name: 웹페이지 생성 (build_site.py)
+        # 커밋·푸시 실패와 무관하게 돌린다. 단 이름 검사가 성공했을 때만.
+        if: ${{ !cancelled() && steps.name_guard.outcome == 'success' }}
         run: python build_site.py
 
       - name: Pages 산출물 업로드
+        id: upload
+        if: ${{ !cancelled() && steps.name_guard.outcome == 'success' }}
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
@@ -140,8 +167,10 @@ jobs:
             --data-urlencode "text=🚨 경매·공매 일일 수집 워크플로가 실패했습니다. 데이터·웹페이지가 갱신되지 않았을 수 있습니다. ${RUN_URL}" || true
 
   deploy:
-    # 수집 데이터 커밋이 끝난 뒤에 배포한다. 저장소 Settings > Pages > Source 를 'GitHub Actions' 로 둬야 한다.
+    # collect 가 끝난 뒤 배포한다. 저장소 Settings > Pages > Source 를 'GitHub Actions' 로 둬야 한다.
+    # 커밋·푸시가 실패해 collect 가 실패로 끝나도, 이름 검사를 통과해 산출물을 올렸으면 배포한다.
     needs: collect
+    if: ${{ !cancelled() && needs.collect.outputs.site_ready == 'true' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
