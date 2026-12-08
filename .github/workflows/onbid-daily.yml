@@ -21,10 +21,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: 저장소 체크아웃
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Python 설정
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -35,7 +35,7 @@ jobs:
         # 물건 사진은 저장소에 커밋하지 않고 Actions 캐시로만 넘긴다 (photos.py 참고).
         # 캐시는 한 번 저장하면 바꿀 수 없어서 실행마다 새 키로 저장하고, 가장 최근 것을 앞부분 일치로 되살린다.
         # 이미 받은 사건은 photo_cache/ 안의 meta.json 으로 알아보고 다시 받지 않는다.
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: photo_cache
           key: photos-v1-${{ github.run_id }}
@@ -95,7 +95,7 @@ jobs:
       - name: 사진 캐시 저장
         # 뒤 단계(이름 검사 등)가 실패해도 이미 받은 사진은 남긴다.
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: photo_cache
           key: photos-v1-${{ github.run_id }}
@@ -121,9 +121,10 @@ jobs:
         run: python build_site.py
 
       - name: Pages 산출물 업로드
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
+          include-hidden-files: true
 
       - name: 실패 알림 (텔레그램)
         # 수집·이름 검사·커밋 등 앞 단계가 실패해 위 텔레그램 단계까지 못 갔을 때도 조용히 끝나지 않게 한다.
@@ -148,4 +149,4 @@ jobs:
     steps:
       - name: GitHub Pages 배포
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
