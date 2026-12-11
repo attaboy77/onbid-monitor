@@ -24,8 +24,8 @@ API는 용도를 요청 조건으로 받지 못하므로 한 번에 받아서 CA
 ------
     data/onbid_commercial_YYYY-MM-DD.csv    상가 (onbid_detail.py 이후 단계의 입력)
     data/onbid_residential_YYYY-MM-DD.csv   주택
-    data/latest.json                        상가 신규 판별용
-    data/onbid_residential_latest.json      주택 신규 판별용
+    data/onbid_commercial_first_seen.json   상가 물건별 최초발견일 (신규 판정, update_first_seen 참고)
+    data/onbid_residential_first_seen.json  주택 물건별 최초발견일
 """
 
 import json
@@ -39,6 +39,7 @@ import pandas as pd
 import requests
 
 import kst
+from name_guard import FIRST_SEEN_KEY_RE
 
 # 로컬 실행 시 .env 파일에서 환경변수를 읽어온다.
 # GitHub Actions에서는 .env 파일이 없고 Secrets가 이미 환경변수로 주입되므로
@@ -98,7 +99,7 @@ CATEGORIES = [
         "max_appraisal": 500_000_000,
         "acq_tax_rate": 0.046,      # 상가 취득세 4.6%
         "floor_coef": True,
-        "latest": "latest.json",    # 기존 파일명 유지
+        "first_seen": "onbid_commercial_first_seen.json",
     },
     {
         "구분": "주택",
@@ -111,7 +112,7 @@ CATEGORIES = [
         "max_appraisal": 100_000_000,
         "acq_tax_rate": 0.011,      # 주택 취득세 1.1%
         "floor_coef": False,        # 주택은 층별 임대료 차이가 작아 층별계수를 쓰지 않는다
-        "latest": "onbid_residential_latest.json",
+        "first_seen": "onbid_residential_first_seen.json",
     },
 ]
 
@@ -503,27 +504,52 @@ def save_empty(category, prefix):
     """조건을 통과한 물건이 없어도 헤더만 있는 CSV를 남긴다.
 
     파일이 없으면 다음 단계(상세조회·텔레그램)가 며칠 전 파일을 오늘 것으로 오인할 수 있다.
-    신규 판별용 latest 파일은 건드리지 않는다.
+    최초발견일 파일은 건드리지 않는다.
     """
     path = output_path(category, prefix)
     pd.DataFrame(columns=OUTPUT_COLUMNS).to_csv(path, index=False, encoding="utf-8-sig")
     print(f"[{category['구분']}] 조건을 통과한 물건이 없습니다. 빈 CSV를 {path} 에 저장했습니다.")
 
 
-def save_output(out, category, prefix, latest_name, preview_cols):
+def update_first_seen(ids, name):
+    """물건별 최초발견일(한국 날짜)을 갱신해 저장하고 {물건관리번호: 날짜} 를 돌려준다.
+
+    파일에는 '지금 목록에 있는 물건' 만 남는다.
+    - 이번에도 목록에 있는 물건: 기록된 날짜를 그대로 둔다 (다시 덮지 않는다).
+    - 처음 보는 물건, 또는 직전 저장 때 목록에 없었다가 돌아온 물건: 오늘 날짜.
+    - 목록에서 빠진 물건: 지운다. 그래서 나중에 돌아오면 그날이 새 최초발견일이 된다 (기일변경 등).
+    신규 = 최초발견일이 오늘인 물건이라, 같은 날 몇 번을 돌려도 그날 신규는 그대로 남는다.
+    파일이 아예 없으면(처음 실행) 날짜를 알 수 없으므로 null 로 두고 신규로 치지 않는다.
+
+    키는 물건관리번호(경매는 '법원 사건번호-물건번호')다. 이름이 섞일 수 없도록 그 형식만 저장한다.
+    일부 지역 수집이 실패한 결과는 수집기가 이 함수까지 오지 않게 막는다 (빠진 물건이 지워지지 않도록).
+    """
+    path = OUT_DIR / name
+    first_run = not path.exists()
+    store = {} if first_run else json.loads(path.read_text(encoding="utf-8"))
+    today = kst.today()
+
+    ids = set(ids)
+    bad = {i for i in ids if not FIRST_SEEN_KEY_RE.fullmatch(i)}
+    if bad:
+        # 키를 그대로 찍으면 로그에 무엇이 섞였는지 남으므로 개수만 알린다.
+        print(f"::warning::{name}: 물건관리번호 형식이 아닌 {len(bad)}건은 최초발견일을 저장하지 않습니다.")
+    updated = {i: (store[i] if i in store else (None if first_run else today)) for i in sorted(ids - bad)}
+    path.write_text(json.dumps(updated, ensure_ascii=False, indent=0) + "\n", encoding="utf-8")
+    return {**updated, **{i: today for i in bad}}
+
+
+def save_output(out, category, prefix, first_seen_name, preview_cols):
     """신규 표시를 붙이고 정렬해서 data/{prefix}_{slug}_YYYY-MM-DD.csv 로 저장한다.
 
     out 은 OUTPUT_COLUMNS 중 '신규'를 뺀 컬럼(+출처별 추가 컬럼)을 가진 DataFrame 이다.
+    신규 = 최초발견일이 오늘(KST)인 물건 (update_first_seen 참고).
     """
-    prev_path = OUT_DIR / latest_name
-    previous = set()
-    if prev_path.exists():
-        previous = set(json.loads(prev_path.read_text(encoding="utf-8")))
-
     ids = out["물건관리번호"].astype(str)
+    first_seen = update_first_seen(ids, first_seen_name)
+    today = kst.today()
     out = out.copy()
-    out["신규"] = ids.map(lambda x: "Y" if previous and x not in previous else "")
-    prev_path.write_text(json.dumps(sorted(set(ids)), ensure_ascii=False), encoding="utf-8")
+    out["신규"] = ids.map(lambda x: "Y" if first_seen.get(x) == today else "")
 
     extras = [c for c in out.columns if c not in OUTPUT_COLUMNS]
     out = out[OUTPUT_COLUMNS + extras].sort_values(sort_column(category), ascending=True)
@@ -532,8 +558,7 @@ def save_output(out, category, prefix, latest_name, preview_cols):
     out.to_csv(path, index=False, encoding="utf-8-sig")
 
     print(f"\n[{category['구분']}] {len(out)}건을 {path} 에 저장했습니다.")
-    if previous:
-        print(f"이 중 신규 {(out['신규'] == 'Y').sum()}건")
+    print(f"이 중 신규(최초발견일 {today}) {(out['신규'] == 'Y').sum()}건")
 
     cols = [c for c in preview_cols if category["floor_coef"] or c not in ("층별계수", "1층환산 평당필요월세")]
     preview = out[cols].head(15).copy()
@@ -565,7 +590,7 @@ def main():
             failed.append(" ".join(target.values()))
 
     # 일부 지역이라도 못 받았으면 결과가 불완전하다. 불완전한 결과를 저장하면 그날 CSV 가 0건처럼 보이고
-    # 신규 판별용 latest.json 까지 덮어써서 다음 날 멀쩡한 물건이 '신규'로 쏟아진다. 그래서 아무것도
+    # 최초발견일 파일에서 빠진 물건이 지워져 다음에 멀쩡한 물건이 '신규'로 쏟아진다. 그래서 아무것도
     # 저장하지 않고 종료 코드 1 로 끝낸다. 워크플로는 이 단계가 실패해도 계속 진행하고, 그날 파일이
     # 없으니 텔레그램에 '공매 수집 파일 없음' 경고가 붙고 웹페이지는 직전 날짜를 보여 준다.
     if failed or not raw:
@@ -588,7 +613,7 @@ def save_categories(raw):
         cols = [c for c in KEEP_COLUMNS if c in df.columns]
         out = df[cols].rename(columns=RENAMES)
         save_output(
-            out, category, "onbid", category["latest"],
+            out, category, "onbid", category["first_seen"],
             ["물건명", "층", "지하여부", "용도", "감정가", "필요월세", "평수",
              "평당필요월세", "층별계수", "1층환산 평당필요월세", "경고"],
         )

@@ -47,6 +47,12 @@ OUT_DIR = Path(__file__).parent / "data"
 CACHE_PATH = OUT_DIR / "court_rights_cache.json"
 COURT_NAME_RE = re.compile(r"court_(commercial|residential)_(\d{4}-\d{2}-\d{2})\.csv")
 
+# 최초발견일 파일(data/*_first_seen.json)의 키로 허용하는 물건관리번호 형식.
+#   경매 '서울중앙지방법원 2025타경103434-1' (법원 사건번호-물건번호) / 공매 '2021-02168-407'
+# 법원 이름 자리는 '…법원'·'…지원' 으로 끝나는 공백 없는 한글만 받는다. 이 형식이 아니면 저장하지 않는다.
+FIRST_SEEN_KEY_RE = re.compile(r"[가-힣]+(?:법원|지원) \d{4}타경\d+-\d+|\d{4}-\d+-\d+")
+FIRST_SEEN_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
 # court_rights.py 가 쓰기 전 검사에 걸리면 GITHUB_ENV 에 이 변수를 남긴다.
 BLOCKED_ENV = "COURT_RIGHTS_NAME_GUARD"
 
@@ -303,7 +309,24 @@ def scan_files(stamp):
             problems.append(f"{detail_path.name}: JSON 을 읽지 못함")
         else:
             problems += [f"{detail_path.name} {p}" for p in court_rights.validate_detail_cache(detail)]
+
+    for path in sorted(OUT_DIR.glob("*_first_seen.json")):
+        problems += [f"{path.name} {p}" for p in validate_first_seen(path)]
     return problems
+
+
+def validate_first_seen(path):
+    """최초발견일 파일: 키는 물건관리번호 형식, 값은 날짜 또는 null 이어야 한다. 키 자체는 로그에 남기지 않는다."""
+    try:
+        store = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return ["JSON 을 읽지 못함"]
+    if not isinstance(store, dict):
+        return ["형식 오류 (객체가 아님)"]
+    bad_key = sum(not FIRST_SEEN_KEY_RE.fullmatch(str(k)) for k in store)
+    bad_val = sum(v is not None and not FIRST_SEEN_DATE_RE.fullmatch(str(v)) for v in store.values())
+    return ([f"물건관리번호 형식이 아닌 키 {bad_key}개"] if bad_key else []) + \
+           ([f"날짜 형식이 아닌 값 {bad_val}개"] if bad_val else [])
 
 
 def mark_blocked():

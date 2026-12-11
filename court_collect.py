@@ -34,8 +34,8 @@ tools/court_capture.py 로 캡처해 보니 물건상세검색은 아래 엔드�
 ------
     data/court_commercial_YYYY-MM-DD.csv    상가 (온비드 CSV와 같은 컬럼 + 경매 전용 컬럼)
     data/court_residential_YYYY-MM-DD.csv   주택
-    data/court_commercial_latest.json       상가 신규 판별용
-    data/court_residential_latest.json      주택 신규 판별용
+    data/court_commercial_first_seen.json   상가 물건별 최초발견일 (신규 판정, onbid_collect2.update_first_seen)
+    data/court_residential_first_seen.json  주택 물건별 최초발견일
     data/court_detail_cache.json            물건 상세 캐시 (대지권 면적 + 매각물건명세서 머리 항목, fill_details 참고)
 
 집합건물은 목록 응답에 토지면적이 없어 물건 상세의 대지권 비율로 '대지권면적' 컬럼을 채운다.
@@ -112,7 +112,7 @@ CATEGORIES = [
         "mcl": "21100",             # 상업용및업무용
         "scl": None,                # 소분류 전체 (근린생활시설·판매·업무 등)
         "max_min_price": 500_000_000,
-        "latest": "court_commercial_latest.json",
+        "first_seen": "court_commercial_first_seen.json",
     },
     {
         **_onbid("주택"),
@@ -121,7 +121,7 @@ CATEGORIES = [
         # (다중주택·기숙사·상가주택·오피스텔·주상복합 제외)
         "scl": {"20101", "20102", "20104", "20105", "20106", "20108"},
         "max_min_price": 100_000_000,
-        "latest": "court_residential_latest.json",
+        "first_seen": "court_residential_first_seen.json",
     },
 ]
 
@@ -601,7 +601,7 @@ def main():
                 failed.append(target["label"])
 
         print(f"\n[{category['구분']}] 총 {len(raw)}행 수집.")
-        # 일부 지역이 빠진 결과를 저장하면 신규 판별용 latest 파일이 어긋난다. 이 구분은 저장하지 않는다.
+        # 일부 지역이 빠진 결과를 저장하면 최초발견일 파일에서 빠진 물건이 지워진다. 이 구분은 저장하지 않는다.
         if failed:
             problems.append(f"{category['구분']}: 실패 지역 {', '.join(failed)}")
             continue
@@ -614,7 +614,7 @@ def main():
             continue
 
         save_output(
-            df, category, "court", category["latest"],
+            df, category, "court", category["first_seen"],
             ["물건관리번호", "층", "용도", "감정가", "최저매각가", "최저가율(%)", "평수",
              "평당필요월세", "1층환산 평당필요월세", "매각기일", "경고"],
         )
