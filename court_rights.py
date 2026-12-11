@@ -104,6 +104,8 @@ import requests
 
 import html as html_lib
 
+import court_aee
+import kst
 from court_collect import HEADERS as COURT_HEADERS, land_right_area
 from name_guard import find_names_output, has_hangul, mark_blocked, mask_names_output, report, scan_frame
 from onbid_telegram import INHERIT_RISK_WORDS, SECTIONS, warn
@@ -560,6 +562,9 @@ class CourtClient:
         self.request("GET", f"{CA}/index.on?w2xPath=/pgj/ui/pgj100/PGJ151F00.xml", headers={"User-Agent": UA})
         lst = self.ca_post("pgj002/selectCortOfcLst.on", {"cortExecrOfcDvsCd": "00079B"}, "")
         self.court_codes = {c["name"]: c["code"] for c in lst["cortOfcLst"]}
+        self.court_names = {code: name for name, code in self.court_codes.items()}
+        # 감정평가요항표 캐시 (court_aee). 부르는 쪽이 court_aee.load() 로 넣어 두면 상세를 받을 때마다 채운다.
+        self.aee = None
         try:        # photos.maintain 이 접속 없이 CSV 의 법원 이름을 사진 디렉터리로 바꾸는 데 쓴다
             import photos
             photos.remember_court_codes(self.court_codes)
@@ -595,6 +600,12 @@ class CourtClient:
             photos.save_court_photos(code, case_no, result)
         except Exception as exc:
             print(f"    ! 사진 저장 실패 {case_no} ({type(exc).__name__})")
+        # 같은 응답의 aeeWevlMnpntLst(감정평가요항표, 사건 단위)를 이름을 가려 담는다. 추가 호출은 없다.
+        if self.aee is not None and code in self.court_names:
+            try:
+                court_aee.remember(self.aee, self.court_names[code], case_no, result, kst.today())
+            except Exception as exc:
+                print(f"    ! 감정평가요항표 저장 실패 {case_no} ({type(exc).__name__})")
         return result
 
     def survey(self, code, case_no):
@@ -880,6 +891,7 @@ def main():
     details = load_detail_cache()
     try:
         client = CourtClient()
+        client.aee = court_aee.load()      # TOP 20 을 날마다 새로 받을 때 요항표도 갱신된다
     except Exception as exc:
         # 접속이 안 돼도 캐시만으로 TOP 밖 물건은 판정할 수 있다. TOP 20 은 미조회로 남는다.
         warn(f"법원경매 사이트 접속 실패: 캐시로만 권리분석합니다 ({type(exc).__name__}: {str(exc)[:120]})")
@@ -904,6 +916,8 @@ def main():
         print(f"{path} 에 덮어썼습니다.")
     CACHE_PATH.write_text(cache_text(cache), encoding="utf-8")
     DETAIL_CACHE_PATH.write_text(detail_cache_text(details), encoding="utf-8")
+    if client is not None and client.aee is not None:
+        court_aee.save(client.aee)       # 검사에 걸리면 쓰지 않는다 (판정 CSV 는 그대로 쓴다)
 
 
 if __name__ == "__main__":

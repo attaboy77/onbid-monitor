@@ -37,6 +37,7 @@ tools/court_capture.py 로 캡처해 보니 물건상세검색은 아래 엔드�
     data/court_commercial_first_seen.json   상가 물건별 최초발견일 (신규 판정, onbid_collect2.update_first_seen)
     data/court_residential_first_seen.json  주택 물건별 최초발견일
     data/court_detail_cache.json            물건 상세 캐시 (대지권 면적 + 매각물건명세서 머리 항목, fill_details 참고)
+    data/court_aee_cache.json               감정평가요항표 캐시 (사건 단위, 이름을 가린 글. court_aee.py 참고)
 
 집합건물은 목록 응답에 토지면적이 없어 물건 상세의 대지권 비율로 '대지권면적' 컬럼을 채운다.
 '건물현황' 컬럼에는 목록의 건물 내역(pjbBuldList: 구조·용도·층별 면적) 원문을 이름을 가려 남긴다.
@@ -328,6 +329,10 @@ DETAIL_FETCH_MAX = 200        # 한 번에 새로 받을 최대 건수. 2026-12 
 # 사진(photos.py)은 같은 상세 응답에서 꺼낸다. 사진이 아직 없는 사건은 사건마다 물건 하나를 골라
 # 상세가 '받을 때'가 아니어도 먼저 받는다. 한 번에 몰아 받지 않고 위 상한 안에서 하루씩 채운다.
 DETAIL_FAIL_STOP = 5          # 연속 실패가 이만큼이면 남은 조회를 그만둔다
+# 감정평가요항표(court_aee)도 같은 상세 응답에서 꺼낸다. 요항표가 들어오기 전에 상세를 받아 둔 사건은
+# 상세가 '받을 때'가 아니라 다시 받지 않으므로, 요항표가 없는 사건을 사건마다 물건 하나씩 따로 받는다.
+# 위 상한 안에서, 그중 요항표만을 위한 조회는 하루 이만큼까지 (며칠에 걸쳐 채운다).
+AEE_BACKFILL_MAX = 50
 NUM_RE = re.compile(r"[\d,]+(?:\.\d+)?")
 
 
@@ -364,8 +369,10 @@ def fill_details(df):
         load_detail_cache, sale_of, validate_detail_cache,
     )
     from name_guard import report
+    import court_aee
 
     cache = load_detail_cache()
+    aee = court_aee.load()
     today = kst.today()
     keys = [item_key(r) for _, r in df.iterrows()]
     sales = [sale_of(r) for _, r in df.iterrows()]
@@ -396,11 +403,26 @@ def fill_details(df):
     in_photo = {i for _, i in photo_need}
     need = photo_need + [(s, i) for s, i in due if i not in in_photo]
 
+    # 요항표가 없는 사건: 위에서 이미 받을 물건이 없는 사건만, 매각기일이 가까운 것부터 사건마다 물건 하나
+    case_of = {i: court_aee.case_key(df.at[i, "법원"], df.at[i, "사건번호"]) for i in df.index}
+    covered = {case_of[i] for _, i in need[:DETAIL_FETCH_MAX]}
+    aee_need, seen_cases = [], set()
+    for s, i in sorted(zip(sales, df.index), key=lambda t: t[0]):
+        case = case_of[i]
+        if case in aee or case in covered or case in seen_cases:
+            continue
+        seen_cases.add(case)
+        aee_need.append((s, i))
+    aee_missing = len(aee_need)
+    need += aee_need[:AEE_BACKFILL_MAX]
+
     if need:
-        print(f"  물건 상세 조회: {len(need)}건 대상 (사진 없는 사건 {len(photo_need)} · 상세 받을 때 {len(due)}), "
+        print(f"  물건 상세 조회: {len(need)}건 대상 (사진 없는 사건 {len(photo_need)} · 상세 받을 때 {len(due)} · "
+              f"요항표 없는 사건 {aee_missing} 중 {min(aee_missing, AEE_BACKFILL_MAX)}), "
               f"이번에 최대 {DETAIL_FETCH_MAX}건 (캐시 {len(cache)}건)")
         try:
             client = client or CourtClient()
+            client.aee = aee            # 상세를 받을 때마다 요항표를 이름을 가려 담는다 (court_aee)
         except Exception as exc:
             print(f"  ! 상세 조회용 접속 실패, 건너뜁니다: {type(exc).__name__}")
             need = []
@@ -436,6 +458,15 @@ def fill_details(df):
         print("  ! 상세 캐시에 허용되지 않은 값이 있어 저장하지 않았습니다.")
     else:
         DETAIL_CACHE_PATH.write_text(detail_cache_text(cache), encoding="utf-8")
+
+    # 감정평가요항표: 오늘 목록에 있는 사건을 표시하고, 오래 안 보인 사건을 지운 뒤 검사해서 쓴다.
+    cases = set(court_aee.case_key(c, n) for c, n in zip(df["법원"], df["사건번호"]))
+    for case in cases & set(aee):
+        aee[case]["used"] = today
+    aee = {k: v for k, v in aee.items() if v.get("used", "") >= cutoff}
+    court_aee.save(aee)
+    print(f"  감정평가요항표: {len(cases & set(aee))}/{len(cases)}개 사건 (캐시 {len(aee)}개 사건)")
+
     with_spec = sum(1 for k in keys if (cache.get(k, {}).get("spec") or {}).get("작성일"))
     print(f"  대지권 면적: {df['대지권면적'].notna().sum()}/{len(df)}건 · 명세서 있음: {with_spec}/{len(df)}건")
     return df

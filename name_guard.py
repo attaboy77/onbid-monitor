@@ -12,7 +12,7 @@
        court_rights.py 는 판정 컬럼과 캐시를 쓰기 전에 court_rights.validate_*() 로 검사하고,
        걸리면 아무것도 쓰지 않고 실패한다.
     2) 이 스크립트를 커밋 직전에 돌려 디스크에 남은 그날 court CSV 전체와 권리분석 캐시,
-       물건 상세 캐시(명세서 자유 기재란을 가린 원문이 들어 있다)를 다시 본다.
+       물건 상세 캐시(명세서 자유 기재란을 가린 원문이 들어 있다), 감정평가요항표 캐시(court_aee)를 다시 본다.
        이름처럼 보이는 문자열이 있거나 1)에서 권리분석이 막혔으면 exit 1 로 실행을 실패시켜
        커밋·배포를 막는다.
 
@@ -356,6 +356,15 @@ def scan_files(stamp):
             problems.append(f"{detail_path.name}: JSON 을 읽지 못함")
         else:
             problems += [f"{detail_path.name} {p}" for p in court_rights.validate_detail_cache(detail)]
+
+    import court_aee
+    if court_aee.AEE_CACHE_PATH.exists():
+        try:
+            aee = json.loads(court_aee.AEE_CACHE_PATH.read_text(encoding="utf-8"))
+        except ValueError:
+            problems.append(f"{court_aee.AEE_CACHE_PATH.name}: JSON 을 읽지 못함")
+        else:
+            problems += [f"{court_aee.AEE_CACHE_PATH.name} {p}" for p in court_aee.validate(aee)]
 
     for path in sorted(OUT_DIR.glob("*_first_seen.json")):
         problems += [f"{path.name} {p}" for p in validate_first_seen(path)]
