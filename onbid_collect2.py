@@ -142,6 +142,7 @@ AREA_CHECK_MIN_PY = 100
 TARGET_YIELD = 0.06          # 목표 수익률
 ASSUMED_WIN_RATE = 0.70      # 낙찰가 / 감정가 가정치
 MIN_PRICE_MARKUP = 1.05      # 경매: 최저매각가 대비 낙찰가 가정치 (최저가보다 조금 높게 낙찰)
+MIN_PRICE_CAP = 1.30         # 경매: 가정낙찰가 상한 = 최저매각가 × 1.3 (감정가 바닥이 최저가를 압도하는 것 방지)
 ACQ_TAX_RATE = 0.046         # 기본 취득세 (상가 4.6%). 주택은 CATEGORIES 에서 1.1%
 LEGAL_FEE = 1_500_000        # 법무비·등기비
 EVICTION_COST = 10_000_000   # 명도비. 공매는 인도명령이 없어 넉넉히 잡는다
@@ -306,12 +307,18 @@ def area_check_flags(df, appraisal_col="감정가", ratio=AREA_CHECK_RATIO, min_
 def assumed_bid_price(appraisal, min_price=None):
     """가정낙찰가. 기본은 감정가 × 가정낙찰률.
 
-    최저매각가를 알 수 있는 경매는 유찰이 거듭되면 감정가 × 70% 보다 훨씬 낮게 낙찰되므로
-    max(최저매각가 × 1.05, 감정가 × 70%) 로 잡는다. 실제 낙찰가는 최저가보다 조금 높게 형성된다.
+    최저매각가를 알 수 있는 경매는 두 가지를 함께 본다.
+      · 아래로: 최저매각가 × 1.05 보다 싸게는 못 산다 (최저가보다 조금 높게 낙찰된다)
+      · 위로  : 감정가 × 70% 바닥을 두되, 최저매각가 × 1.3 을 넘지 않는다
+
+    상한이 필요한 이유 — 유찰이 거듭되면 최저매각가가 감정가의 10% 아래까지 떨어진다.
+    상한이 없으면 유찰 3회 이상 물건 전부가 감정가 × 70% 로 계산돼 최저매각가가 아예
+    무시된다 (2026-12-11 기준 상가 109건 중 58건, 유찰 3회 이상은 100%).
+    8회 유찰 물건을 최저가의 8.5배에 산다고 가정하는 셈이라 순위가 크게 뒤틀린다.
     """
     bid = appraisal * ASSUMED_WIN_RATE
     if min_price and not pd.isna(min_price):
-        bid = max(min_price * MIN_PRICE_MARKUP, bid)
+        bid = max(min_price * MIN_PRICE_MARKUP, min(bid, min_price * MIN_PRICE_CAP))
     return bid
 
 
