@@ -836,10 +836,10 @@ TEMPLATE = r"""<!doctype html>
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif; }
-header { padding: 16px 16px 8px; max-width: 1400px; margin: 0 auto; }
+header { padding: 16px 16px 8px; max-width: 2400px; margin: 0 auto; }
 h1 { font-size: 20px; margin: 0 0 4px; }
 .sub { color: var(--muted); font-size: 13px; }
-main { max-width: 1400px; margin: 0 auto; padding: 0 16px 32px; }
+main { max-width: 2400px; margin: 0 auto; padding: 0 16px 32px; }
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 8px 0 12px; }
 .tab { border: 0; background: none; color: var(--muted); font: inherit; font-weight: 600;
   padding: 10px 14px; border-bottom: 2px solid transparent; cursor: pointer; }
@@ -860,14 +860,17 @@ input[type=search] { flex: 1 1 180px; min-width: 0; }
 .legend i.r2 { background: var(--rights-bg); border-color: var(--rights-line); }
 .wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
-th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; vertical-align: top; }
+th, td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; vertical-align: top; }
+/* 헤더는 두 줄로 접히게 둔다. 긴 제목("1층환산 평당")이 칸 폭을 억지로 늘리는 걸 막는다 */
 th { position: sticky; top: 0; background: var(--panel); font-size: 12px; color: var(--muted);
-  cursor: pointer; user-select: none; }
+  cursor: pointer; user-select: none; white-space: normal; }
 th:hover { color: var(--text); }
 th[aria-sort="ascending"]::after { content: " ▲"; }
 th[aria-sort="descending"]::after { content: " ▼"; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
-td.name { white-space: normal; min-width: 480px; max-width: 600px; }
+td.name { white-space: normal; min-width: 400px; max-width: 640px; }
+/* 임차인 인수·기타 권리 칸이 한두 글자로 쪼그라들지 않게 바닥을 깔아준다 */
+td.wide { min-width: 150px; }
 .nm { display: flex; gap: 10px; align-items: flex-start; }
 /* 한글 물건명이 단어 중간에서 끊기지 않게 (띄어쓰기에서만 줄바꿈). 띄어쓰기 없이 칸보다 긴 덩어리만 넘칠 때 끊는다 */
 .nm > div { min-width: 0; word-break: keep-all; overflow-wrap: break-word; }
@@ -898,6 +901,13 @@ tr.holdhead td { background: var(--bg); color: var(--warn); font-weight: 700; pa
 tr.held td { color: var(--muted); }
 .holdwhy { display: block; color: var(--warn); font-size: 12px; font-weight: 600; }
 .k { display: none; }
+
+/* 좁은 노트북(1500px 이하): 썸네일과 물건칸을 줄여 14칸이 최대한 들어가게 한다 */
+@media (min-width: 761px) and (max-width: 1500px) {
+  .th { flex: 0 0 120px; width: 120px; height: 90px; }
+  .th img { width: 120px; height: 90px; }
+  td.name { min-width: 350px; }
+}
 
 @media (max-width: 760px) {
   #mobileSort { display: inline-block; }
@@ -949,7 +959,8 @@ const DATA = __DATA__;
 
 const COLS = [
   { key: "name", label: "물건", cls: "name", text: true },
-  { key: "src", label: "출처", text: true, hideM: true },
+  // 출처(경매/공매) 칸은 뺐다. 물건명 앞 뱃지에 이미 같은 내용이 있고, 그 46px이 있어야 14칸이 다 들어간다.
+  // it.src 자체는 뱃지와 공매/경매 필터에서 계속 쓴다.
   { key: "floorN", label: "층", n: true },
   { key: "py", label: "전유평", n: true },
   { key: "appraisal", label: "감정가", n: true },
@@ -1008,7 +1019,6 @@ function cell(c, it) {
         (it.case ? `<span class="case">${esc(it.case)} ` +
           `<button type="button" class="copy" data-copy="${esc(it.caseNo)}">번호 복사</button></span>` : "") + `</div></div></td>`;
     }
-    case "src": return `<td class="hideM">${esc(it.src)}</td>`;
     case "floorN": return `<td class="n">${k}${esc(it.floor)}</td>`;
     case "py": return `<td class="n">${k}${it.py == null ? "-" : it.py.toFixed(1) + "평"}</td>`;
     case "appraisal": return `<td class="n">${k}${esc(it.appraisalT)}</td>`;
