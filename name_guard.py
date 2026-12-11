@@ -87,6 +87,13 @@ STOPWORDS = {
     "차순위", "전차인", "전대인", "전대차", "전소유자", "지상권", "지상권자", "법정지상권", "강제경매",
     "임의경매", "유치권자", "예고등기", "지방세", "임금채권", "배우자", "유익비", "양수인", "양도인",
     "피상속인", "주거지",
+    # 2026-12-11 공매 유의사항 '명도책임은 매수인 부담이며' 가 '매수인 ○○○' 로 가려졌다.
+    # '부담' 은 앞 두 글자 비교로 활용형(부담임·부담한다·부담하여야 …)까지 막는다. '부' 로 시작하는 일반 낱말도 같이 둔다.
+    "부담", "부담이며", "부담임", "부담한다", "부담으로",
+    "부대", "부속", "부지", "부착", "부합", "부동산", "부근", "부재", "부족", "부과", "부당", "부적격",
+    "부기", "부채",
+    # 같은 공매 문구의 '공부열람을 통해 정확한 점유관계' 가 '○○○ 점유관계' 로 가려졌다 (사람 말 앞 이름 규칙).
+    "정확", "정확한",
 }
 # 덩어리 전체가 이 낱말일 때만 이름이 아니라고 본다 (앞 두 글자 비교에는 쓰지 않는다).
 # '진정' 은 '진정소유자' 의 용어지만 '진정훈' 같은 이름의 앞 두 글자이기도 하다.
@@ -96,9 +103,11 @@ EXACT_TERMS = {"진정", "전유", "방실", "공용", "주거", "경매", "공�
 
 
 def is_common_word(name, run=None, extra=frozenset()):
-    """이름 후보가 일반 낱말인지. STOPWORDS(+extra) 는 전체·앞 두 글자, EXACT_TERMS 는 전체만 본다."""
+    """이름 후보가 일반 낱말인지. STOPWORDS(+extra) 는 전체·앞 두 글자, EXACT_TERMS 는 전체만 본다.
+    '역' 으로 끝나는 말(사당역·정발산역)은 지하철역 이름으로 본다. 감정평가요항표 교통상황 칸에서
+    '사당역(지하철 2호선 및 4호선)이' 가 이름으로 가려졌다 (2026-12-11). '역' 으로 끝나는 이름은 드물다."""
     stops = STOPWORDS | extra
-    return (name in stops or name[:2] in stops or name in EXACT_TERMS
+    return (name in stops or name[:2] in stops or name in EXACT_TERMS or name.endswith("역")
             or (run is not None and (run in stops or run in EXACT_TERMS)))
 # 이름 뒤에 붙는 조사 (긴 것부터 뗀다)
 PARTICLES = sorted(
@@ -114,6 +123,17 @@ NAME_CONTEXT_RE = re.compile(
     r"(?=(" + "|".join(sorted(ROLE_WORDS, key=len, reverse=True)) + r")"
     r"(\s*[:：]?\s*\(?\s*)([가-힣]+))"
 )
+# 사람 말과 이름 사이에 조사·따옴표·대시가 끼는 꼴. 위 규칙과 따로 돌린다 (하나로 합치면
+# '임차인이순자' 에서 '이' 를 조사로 먹어 '순자' 만 보게 된다).
+#   '소유자는 ""홍길동""임'  '소유자는 홍길동임'  '임차권자 ""홍길동""'  '소유자-홍길동'
+# 조사 뒤에는 구분 문자가 하나 이상 와야 한다 ('소유자는홍길동' 처럼 붙여 쓴 꼴은 보지 않는다).
+# 조사는 은/는 만 받는다. 이/가 뒤에는 동사가 와서 '점유자가 사용했던', '신고인이 지정되는' 이
+# 이름으로 가려졌다 (2026-12-11 기존 캐시 비교).
+_QUOTES = "\"'“”‘’「」『』"
+NAME_CONTEXT_SEP_RE = re.compile(
+    r"(?=(" + "|".join(sorted(ROLE_WORDS, key=len, reverse=True)) + r")"
+    r"((?:[은는])?[\s:：\-–—(（\[" + _QUOTES + r"]+)([가-힣]+))"
+)
 
 
 def _strip_particle(run):
@@ -126,7 +146,8 @@ def _strip_particle(run):
 def _name_spans(text):
     """이름으로 보이는 부분의 (시작, 끝) 목록."""
     spans = []
-    for m in NAME_CONTEXT_RE.finditer(text):
+    matches = list(NAME_CONTEXT_RE.finditer(text)) + list(NAME_CONTEXT_SEP_RE.finditer(text))
+    for m in matches:
         run = m.group(3)
         if len(run) > MAX_RUN:
             continue
@@ -136,7 +157,29 @@ def _name_spans(text):
         if is_common_word(name, run):
             continue
         spans.append((m.start(3), m.start(3) + len(name)))
+        if run == name:
+            spans += _list_followers(text, m.start(3) + len(name))
     return sorted(set(spans))
+
+
+# 사람 말 뒤 이름에 쉼표로 이어지는 이름 묶음. '신청채권자는 홍길동, 김철수의 채권' 의 '김철수'.
+# 사람 말 바로 뒤 이름(위 규칙들)을 찾았을 때만 그 끝에서부터 따라간다. 조사가 붙은 이름에서 묶음이 끝난다.
+LIST_NEXT_RE = re.compile(r"\s*[,，、]\s*([가-힣]+)")
+
+
+def _list_followers(text, end, extra=frozenset()):
+    spans = []
+    while (m := LIST_NEXT_RE.match(text, end)):
+        run = m.group(1)
+        name = _strip_particle(run)
+        if (len(run) > MAX_RUN or not 2 <= len(name) <= 4 or name[0] not in SURNAMES
+                or is_common_word(name, run, extra)):
+            break
+        spans.append((m.start(1), m.start(1) + len(name)))
+        if run != name:
+            break
+        end = m.start(1) + len(name)
+    return spans
 
 
 def find_names(text):
@@ -208,11 +251,12 @@ OUTPUT_STOPWORDS = STOPWORDS | {
     "면적", "상호", "명칭", "인하여", "의하여", "대하여", "관하여", "위하여", "공유자", "공유", "대지",
 }
 _OUT_ROLE = r"(?:신청채권자|채권자|가처분권자|가압류권자|근저당권자|전세권자|권리자|신고자|매수인|양도인|양수인)"
+OUT_ROLE_RE = re.compile(_OUT_ROLE + r"\s*(?:은|는|:|：)?\s*\(?\s*([가-힣]{2,4})(?=\s*(?:[,)·/]|및|외|$|\s))")
 OUTPUT_NAME_RES = (
     # '홍길동(상호)이 …' : 이름 바로 뒤 괄호 + 이/가
     re.compile(r"(?<![가-힣])([가-힣]{3})(?=\s*\([^()]{1,30}\)\s*[이가](?![가-힣]))"),
-    # '신청채권자는 홍길동,' '신청채권자(홍길동)' '가처분권자 홍길동'
-    re.compile(_OUT_ROLE + r"\s*(?:은|는|:|：)?\s*\(?\s*([가-힣]{2,4})(?=\s*(?:[,)·/]|및|외|$|\s))"),
+    # '신청채권자는 홍길동,' '신청채권자(홍길동)' '가처분권자 홍길동'  (쉼표로 이어진 이름도 가린다)
+    OUT_ROLE_RE,
     # '홍길동 지분: 가압류'
     re.compile(r"(?<![가-힣])([가-힣]{2,4})(?=\s*지분)"),
     # '- 홍길동: 주택임차권의 …' : 줄·항목 머리의 '이름:'
@@ -235,7 +279,10 @@ def mask_names_output(text):
             if (name[0] in SURNAMES and not is_common_word(name, extra=OUTPUT_STOPWORDS)
                     and not name.endswith("하여")):
                 spans.append(m.span(1))
-        for a, b in reversed(spans):
+                # 머리 이름에 조사가 붙어 있으면 묶음이 아니다 ('매수인 부담이며, 현장답사 및')
+                if rx is OUT_ROLE_RE and _strip_particle(name) == name:
+                    spans += _list_followers(text, m.end(1), OUTPUT_STOPWORDS)
+        for a, b in reversed(sorted(set(spans))):
             text = text[:a] + MASK + text[b:]
     return text
 
