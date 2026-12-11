@@ -20,8 +20,8 @@ site/index.html 한 장으로 만든다. 데이터는 HTML 안에 JSON으로 박
       상세는 480px 사진 격자 + 누르면 크게 보기. 빌드할 때 쓰는 사진만 site/photos/<해시>/ 로 복사한다.
       경매 사진은 사건 단위라 상세에 '같은 사건의 사진' 안내를 단다.
     - 감정평가현황 (court_aee 의 data/court_aee_cache.json): 경매 상세의 건축물현황 다음에 요항표 항목을
-      제목·글로 싣는다. 사건 단위라 '같은 사건의 감정평가요항표' 안내를 단다. 기본은 접어 두되
-      '기타참고사항'·'공부와의 차이' 는 함정이 적히는 칸이라 늘 보인다. 요항표가 없으면 칸을 띄우지 않는다.
+      제목·글로 싣는다. 사건 단위라 '같은 사건의 감정평가요항표' 안내를 단다. 위치·교통·이용상태·
+      공부와의 차이·기타참고사항은 늘 보이고 나머지는 접어 둔다. 빈 항목('--.')은 빼고, 보여 줄 게 없으면 칸을 띄우지 않는다.
     - 물건명 옆 '🗺 지도': 카카오맵 주소 검색 (onbid_telegram.map_link, 주소를 못 뽑으면 생략)
     - 물건명 옆 '원본↗': 공매는 온비드 물건 상세, 경매는 법원경매 경매사건검색 화면
       (법원경매는 물건별 고정 주소가 없다. onbid_telegram.COURT_CASE_SEARCH_URL 참고.
@@ -463,40 +463,61 @@ def building_section(raw):
     return "".join(out)
 
 
-# 접어 두지 않는 요항표 항목: 임대관계·점유·공부와 다른 현황 같은 함정이 적힌다.
-AEE_PINNED = {"00083014", "00083026", "00083027"}   # 공부와의 차이, 기타참고사항(임대관례 및 기타), 기타참고사항
+# 늘 보이는 요항표 항목 (이 순서로 앞에 둔다). 나머지는 접어 두고 원래 순번대로 뒤에 붙인다.
+#   위치 및 주위환경, 교통상황, 이용상태, 공부와의 차이, 기타참고사항(임대관례 및 기타)
+#   공장 요항표의 '기타참고사항'(00083027)은 화면 제목이 같아 같은 자리에 둔다.
+AEE_SHOWN = ["00083001", "00083003", "00083006", "00083014", "00083026", "00083027"]
+# 내용이 이것뿐이면 줄을 만들지 않는다 ('--.', '-', '해당없음' …)
+AEE_EMPTY_RE = re.compile(r"[\s\-.·~]*(?:해당\s*(?:사항)?\s*없음)?[\s\-.·~]*")
+
+
+def aee_title(it):
+    """화면에 쓰는 제목: 코드표 제목에서 괄호 부분을 뗀다 ('기타참고사항(임대관례 및 기타)' → '기타참고사항').
+    저장본의 제목은 그대로 둔다."""
+    title = court_aee.ITEM_NAMES.get(str(it.get("항목"))) or text(it.get("제목")) or str(it.get("항목"))
+    return re.sub(r"\s*\([^()]*\)", "", title).strip() or title
 
 
 def aee_section(row):
-    """감정평가현황: 같은 사건의 감정평가요항표. 요항표가 없으면 None (칸을 띄우지 않는다).
+    """감정평가현황: 같은 사건의 감정평가요항표. 보여 줄 항목이 없으면 None (칸을 띄우지 않는다).
 
-    표(토지·구분건물·공장 …)마다 처음 나온 순서로 묶고, 그 안은 순번 순서. 화면(법원경매)과 같은 묶음이다.
+    표(토지·구분건물·공장 …)마다 처음 나온 순서로 묶는다. 묶음 안에서는 AEE_SHOWN 순서로 늘 보이는 항목을
+    앞에 두고, 나머지는 순번 순서로 뒤에 붙여 접어 둔다. 내용이 '--.'·'해당없음' 뿐인 항목은 뺀다.
     글은 저장할 때 가렸지만 페이지에 쓰기 직전에 mask_out 으로 한 번 더 가린다."""
     try:
         entry = CACHES["aee"].get(court_aee.case_key(row["법원"], row["사건번호"])) or {}
     except (KeyError, TypeError):
         return None
-    items = [it for it in entry.get("items") or [] if isinstance(it, dict)]
+    items = []
+    for it in entry.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        body = mask_out(text(it.get("글")))
+        if not body or AEE_EMPTY_RE.fullmatch(body):
+            continue
+        items.append((it, body))
     if not items:
         return None
     h = escape
-    tables = list(dict.fromkeys(str(it.get("표")) for it in items))
+
+    def order(pair):
+        it = pair[0]
+        code = str(it.get("항목"))
+        seq = it.get("순번") if isinstance(it.get("순번"), int) else 9999
+        return (AEE_SHOWN.index(code), seq) if code in AEE_SHOWN else (len(AEE_SHOWN), seq)
+
+    tables = list(dict.fromkeys(str(it.get("표")) for it, _ in items))
     blocks, hidden = [], 0
     for table in tables:
-        rows = sorted((it for it in items if str(it.get("표")) == table),
-                      key=lambda it: it.get("순번") if isinstance(it.get("순번"), int) else 9999)
+        rows = sorted((pair for pair in items if str(pair[0].get("표")) == table), key=order)
         if len(tables) > 1:
             blocks.append(f'<h3 class="aee-t">{h(court_aee.TABLE_NAMES.get(table, "감정평가요항표"))}</h3>')
         dl = []
-        for it in rows:
-            code = str(it.get("항목"))
-            pin = code in AEE_PINNED
-            hidden += not pin
-            title = court_aee.ITEM_NAMES.get(code) or text(it.get("제목")) or code
-            body = mask_out(text(it.get("글")))
-            body = h(body).replace("\n", "<br>") if body else "-"
-            cls = "pin" if pin else "fo"
-            dl.append(f'<dt class="{cls}">{h(title)}</dt><dd class="{cls}">{body}</dd>')
+        for it, body in rows:
+            shown = str(it.get("항목")) in AEE_SHOWN
+            hidden += not shown
+            cls = "pin" if shown else "fo"
+            dl.append(f'<dt class="{cls}">{h(aee_title(it))}</dt><dd class="{cls}">{h(body).replace(chr(10), "<br>")}</dd>')
         blocks.append("<dl>" + "".join(dl) + "</dl>")
     toggle = (f'<button type="button" class="aee-tg" data-n="{hidden}" hidden>나머지 {hidden}개 항목 펼치기</button>'
               if hidden else "")
@@ -1163,7 +1184,7 @@ table.bldg td:nth-child(2), table.bldg td:nth-child(3), table.tenants td:nth-chi
 .aee dd { line-height: 1.55; }
 .aee h3.aee-t { font-size: 13px; margin: 14px 0 6px; padding-top: 10px; border-top: 1px solid var(--line); }
 .aee h3.aee-t:first-of-type { margin-top: 0; padding-top: 0; border-top: 0; }
-.aee dt.pin { color: var(--warn); font-weight: 600; }
+.aee dt.pin { font-weight: 600; }
 .aee.folded .fo { display: none; }
 .aee-tg { margin-top: 10px; font: inherit; font-size: 13px; padding: 4px 10px; cursor: pointer; color: var(--accent);
   background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
