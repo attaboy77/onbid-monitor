@@ -33,11 +33,12 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import requests
+
+import kst
 
 # 로컬 실행 시 .env 파일에서 환경변수를 읽어온다.
 # GitHub Actions에서는 .env 파일이 없고 Secrets가 이미 환경변수로 주입되므로
@@ -495,8 +496,7 @@ def _fmt(value):
 
 
 def output_path(category, prefix):
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    return OUT_DIR / f"{prefix}_{category['slug']}_{stamp}.csv"
+    return OUT_DIR / f"{prefix}_{category['slug']}_{kst.today()}.csv"
 
 
 def save_empty(category, prefix):

@@ -57,11 +57,12 @@ data/onbid_residential_detail_*.csv (주택) 를 각각 읽어
 
 import re
 import sys
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+import kst
 
 OUT_DIR = Path(__file__).parent / "data"
 
@@ -161,7 +162,7 @@ def main():
 
 def process(src_path):
     m = DETAIL_NAME_RE.fullmatch(src_path.name)
-    slug, stamp = (m.group(1), m.group(2)) if m else ("commercial", datetime.now().strftime("%Y-%m-%d"))
+    slug, stamp = (m.group(1), m.group(2)) if m else ("commercial", kst.today())
     # 주택은 층별계수를 쓰지 않으므로 평당필요월세로 줄 세운다.
     rank_col = "1층환산 평당필요월세" if slug == "commercial" else "평당필요월세"
 

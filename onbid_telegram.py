@@ -41,12 +41,13 @@ import html
 import os
 import re
 import sys
-from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from pathlib import Path
 
 import pandas as pd
 import requests
+
+import kst
 
 # Windows 콘솔(cp949)에서도 이모지/한글이 깨지지 않도록 표준출력을 UTF-8로 강제한다.
 try:
@@ -589,7 +590,7 @@ def main():
     # 전날을 고르므로, 그대로 보내면 어제 물건이 오늘 알림처럼 나간다.
     expected = None
     if not args and os.environ.get("GITHUB_ACTIONS") == "true":
-        expected = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+        expected = kst.today()
 
     text = build_message(stamp, expected)
     if text is None:

@@ -48,10 +48,12 @@ import json
 import re
 import shutil
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 
 from PIL import Image, ImageOps
+
+import kst
 
 PHOTO_DIR = Path(__file__).parent / "photo_cache"
 MAX_PHOTOS = 8
@@ -65,14 +67,13 @@ COURT_PICK = [("000245", 5), ("000241", 2)]
 KEEP_DAYS = 60                  # 이 기간 동안 목록에 안 나온 사건은 지운다 (물건 상세 캐시와 같은 기준)
 DOWNLOAD_TIMEOUT = 30
 DOWNLOAD_MAX_BYTES = 20_000_000  # 공매 BMP 가 4MB 안팎. 이보다 크면 받지 않는다
-KST = timezone(timedelta(hours=9))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 Image.MAX_IMAGE_PIXELS = 40_000_000     # 비정상적으로 큰 이미지(압축 폭탄) 방지
 
 
 def today():
-    return datetime.now(KST).strftime("%Y-%m-%d")
+    return kst.today()
 
 
 def _safe(part):
@@ -277,7 +278,7 @@ def all_dirs():
 def maintain(stamp=None):
     stamp = stamp or today()
     now = today()
-    cutoff = (datetime.now(KST) - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
+    cutoff = (kst.now() - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
     current = _current_dirs(stamp)
     touched = removed = 0
     for d in all_dirs():

@@ -47,12 +47,13 @@ import json
 import re
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 
 import pandas as pd
 import requests
 
+import kst
 from name_guard import mask_names_output
 # 수익률 역산 가정과 공통 필터, 층 파싱은 온비드 수집기와 같은 것을 쓴다. 한쪽만 바꾸면 비교가 어긋난다.
 from onbid_collect2 import (
@@ -85,7 +86,6 @@ HEADERS = {
     "sc-userid": "SYSTEM",
 }
 
-KST = timezone(timedelta(hours=9))
 PAGE_SIZE = 50      # 서버 상한. 100은 400 오류
 BID_DAYS = 180      # 오늘부터 며칠 뒤 매각기일까지 볼지
 
@@ -366,7 +366,7 @@ def fill_details(df):
     from name_guard import report
 
     cache = load_detail_cache()
-    today = datetime.now(KST).strftime("%Y-%m-%d")
+    today = kst.today()
     keys = [item_key(r) for _, r in df.iterrows()]
     sales = [sale_of(r) for _, r in df.iterrows()]
     # 매각기일이 가까운 것부터 (한도에 걸려도 곧 입찰할 물건이 먼저 채워진다)
@@ -426,7 +426,7 @@ def fill_details(df):
     for k in keys:
         if k in cache:
             cache[k]["used"] = today
-    cutoff = (datetime.now(KST) - timedelta(days=DETAIL_CACHE_KEEP_DAYS)).strftime("%Y-%m-%d")
+    cutoff = (kst.now() - timedelta(days=DETAIL_CACHE_KEEP_DAYS)).strftime("%Y-%m-%d")
     cache = {k: v for k, v in cache.items() if v.get("used", "") >= cutoff}
 
     problems = validate_detail_cache(json.loads(detail_cache_text(cache)))
@@ -577,9 +577,8 @@ def build_dataframe(raw_rows, category):
 # ---------------------------------------------------------------------------
 
 def main():
-    # GitHub Actions 러너는 UTC 라 07:37 KST 실행 때 date.today() 가 전날이 된다.
-    # 시작일이 과거면 검색 결과가 0건이 되므로 한국 날짜를 쓴다.
-    start = datetime.now(KST).date()
+    # 시작일이 과거면 검색 결과가 0건이 되므로 한국 날짜를 쓴다 (kst.py 참고).
+    start = kst.now().date()
     end = start + timedelta(days=BID_DAYS)
     start_s, end_s = start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
     print(f"매각기일 {start_s} ~ {end_s}")
