@@ -19,6 +19,9 @@ site/index.html 한 장으로 만든다. 데이터는 HTML 안에 JSON으로 박
     - 사진 (photos.py 의 photo_cache/): 목록은 물건명 왼쪽에 160x120 썸네일 (없으면 빈 자리),
       상세는 480px 사진 격자 + 누르면 크게 보기. 빌드할 때 쓰는 사진만 site/photos/<해시>/ 로 복사한다.
       경매 사진은 사건 단위라 상세에 '같은 사건의 사진' 안내를 단다.
+    - 감정평가현황 (court_aee 의 data/court_aee_cache.json): 경매 상세의 건축물현황 다음에 요항표 항목을
+      제목·글로 싣는다. 사건 단위라 '같은 사건의 감정평가요항표' 안내를 단다. 기본은 접어 두되
+      '기타참고사항'·'공부와의 차이' 는 함정이 적히는 칸이라 늘 보인다. 요항표가 없으면 칸을 띄우지 않는다.
     - 물건명 옆 '🗺 지도': 카카오맵 주소 검색 (onbid_telegram.map_link, 주소를 못 뽑으면 생략)
     - 물건명 옆 '원본↗': 공매는 온비드 물건 상세, 경매는 법원경매 경매사건검색 화면
       (법원경매는 물건별 고정 주소가 없다. onbid_telegram.COURT_CASE_SEARCH_URL 참고.
@@ -41,6 +44,7 @@ from urllib.parse import quote
 
 import pandas as pd
 
+import court_aee
 import name_guard
 import photos
 from court_collect import building_rows
@@ -355,7 +359,7 @@ def load_json(path):
 
 
 # 경매 물건 상세용 캐시 (court_rights). main 에서 한 번 읽는다.
-CACHES = {"rights": {}, "detail": {}}
+CACHES = {"rights": {}, "detail": {}, "aee": {}}
 
 
 def court_spec(row):
@@ -457,6 +461,49 @@ def building_section(raw):
                              f"<strong>{total / PYEONG:,.1f}평</strong>", ""])
             out.append(table_html(["층·구분", "면적", "평", "비고"], body, "bldg"))
     return "".join(out)
+
+
+# 접어 두지 않는 요항표 항목: 임대관계·점유·공부와 다른 현황 같은 함정이 적힌다.
+AEE_PINNED = {"00083014", "00083026", "00083027"}   # 공부와의 차이, 기타참고사항(임대관례 및 기타), 기타참고사항
+
+
+def aee_section(row):
+    """감정평가현황: 같은 사건의 감정평가요항표. 요항표가 없으면 None (칸을 띄우지 않는다).
+
+    표(토지·구분건물·공장 …)마다 처음 나온 순서로 묶고, 그 안은 순번 순서. 화면(법원경매)과 같은 묶음이다.
+    글은 저장할 때 가렸지만 페이지에 쓰기 직전에 mask_out 으로 한 번 더 가린다."""
+    try:
+        entry = CACHES["aee"].get(court_aee.case_key(row["법원"], row["사건번호"])) or {}
+    except (KeyError, TypeError):
+        return None
+    items = [it for it in entry.get("items") or [] if isinstance(it, dict)]
+    if not items:
+        return None
+    h = escape
+    tables = list(dict.fromkeys(str(it.get("표")) for it in items))
+    blocks, hidden = [], 0
+    for table in tables:
+        rows = sorted((it for it in items if str(it.get("표")) == table),
+                      key=lambda it: it.get("순번") if isinstance(it.get("순번"), int) else 9999)
+        if len(tables) > 1:
+            blocks.append(f'<h3 class="aee-t">{h(court_aee.TABLE_NAMES.get(table, "감정평가요항표"))}</h3>')
+        dl = []
+        for it in rows:
+            code = str(it.get("항목"))
+            pin = code in AEE_PINNED
+            hidden += not pin
+            title = court_aee.ITEM_NAMES.get(code) or text(it.get("제목")) or code
+            body = mask_out(text(it.get("글")))
+            body = h(body).replace("\n", "<br>") if body else "-"
+            cls = "pin" if pin else "fo"
+            dl.append(f'<dt class="{cls}">{h(title)}</dt><dd class="{cls}">{body}</dd>')
+        blocks.append("<dl>" + "".join(dl) + "</dl>")
+    toggle = (f'<button type="button" class="aee-tg" data-n="{hidden}" hidden>나머지 {hidden}개 항목 펼치기</button>'
+              if hidden else "")
+    one = "" if len(tables) > 1 else f' · {h(court_aee.TABLE_NAMES.get(tables[0], "감정평가요항표"))}'
+    # 접기는 스크립트가 건다 (스크립트가 없으면 다 보인다). 펼치기 버튼도 그때 보인다.
+    return (f'<div class="aee"><p class="hint aee-note">같은 사건의 감정평가요항표입니다.{one}</p>'
+            + "".join(blocks) + toggle + "</div>")
 
 
 def detail_rows(row):
@@ -597,7 +644,11 @@ def detail_rows(row):
                     ("임차인현황", tenant_section(spec, occupants))]
         if spec is not None:
             sections.append(("매각물건명세서", spec_rows(spec)))
-        sections += [("건축물현황", building_section(row.get("건물현황"))), ("수익성 (필요월세)", rent)]
+        sections.append(("건축물현황", building_section(row.get("건물현황"))))
+        aee = aee_section(row)
+        if aee:
+            sections.append(("감정평가현황", aee))
+        sections.append(("수익성 (필요월세)", rent))
         return sections
     return [("기본 정보", basic), ("가격·일정", price), ("권리관계", rights),
             ("임대차", lease), ("수익성 (필요월세)", rent)]
@@ -704,6 +755,7 @@ def main():
 
     CACHES["rights"] = load_json(RIGHTS_CACHE_PATH)
     CACHES["detail"] = load_json(DETAIL_CACHE_PATH)
+    CACHES["aee"] = load_json(court_aee.AEE_CACHE_PATH)
     clear_site_photos()
     data, details = build_data(stamp)
     note = ""
@@ -733,7 +785,9 @@ def main():
     (SITE_DIR / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
     counts = ", ".join(f"{s['title']} {len(s['items'])}건" for s in data["sections"])
     with_photo = sum(1 for _, _, r in details if r.get("_사진"))
-    print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개 (사진 있는 물건 {with_photo})")
+    with_aee = sum(1 for _, _, r in details if r["출처"] == "경매" and aee_section(r))
+    print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개 "
+          f"(사진 있는 물건 {with_photo} · 감정평가현황 있는 물건 {with_aee})")
 
 
 TEMPLATE = r"""<!doctype html>
@@ -1104,6 +1158,15 @@ table.bldg td:nth-child(2), table.bldg td:nth-child(3), table.tenants td:nth-chi
 .card p.hint { margin: 8px 0 0; }
 .card h2 small { color: var(--muted); font-weight: 400; font-size: 12px; }
 .card p.photo-note { margin: -4px 0 8px; }
+.card p.aee-note { margin: -4px 0 8px; }
+.aee dl { grid-template-columns: 170px minmax(0, 1fr); gap: 8px 12px; }
+.aee dd { line-height: 1.55; }
+.aee h3.aee-t { font-size: 13px; margin: 14px 0 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+.aee h3.aee-t:first-of-type { margin-top: 0; padding-top: 0; border-top: 0; }
+.aee dt.pin { color: var(--warn); font-weight: 600; }
+.aee.folded .fo { display: none; }
+.aee-tg { margin-top: 10px; font: inherit; font-size: 13px; padding: 4px 10px; cursor: pointer; color: var(--accent);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
 .photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
 .ph { padding: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg);
   cursor: zoom-in; display: flex; align-items: center; justify-content: center; aspect-ratio: 4 / 3; }
@@ -1121,6 +1184,8 @@ table.bldg td:nth-child(2), table.bldg td:nth-child(3), table.tenants td:nth-chi
   .layout { grid-template-columns: 1fr; }
   aside { position: static; }
   dl { grid-template-columns: 110px minmax(0, 1fr); }
+  .aee dl { grid-template-columns: 1fr; gap: 2px; }
+  .aee dd { margin-bottom: 8px; }
 }
 </style>
 </head>
@@ -1174,6 +1239,20 @@ document.getElementById("back").addEventListener("click", (e) => {
       history.back();
     }
   } catch (_) {}
+});
+// 감정평가현황 펼치기·접기. 늘 보이는 항목(기타참고사항·공부와의 차이)은 접어도 남는다.
+document.querySelectorAll(".aee").forEach((box) => {
+  const b = box.querySelector(".aee-tg");
+  if (!b) return;
+  box.classList.add("folded");
+  b.hidden = false;
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest(".aee-tg");
+  if (!b) return;
+  const box = b.closest(".aee");
+  const folded = box.classList.toggle("folded");
+  b.textContent = folded ? `나머지 ${b.dataset.n}개 항목 펼치기` : "접기";
 });
 document.addEventListener("click", (e) => {
   const b = e.target.closest(".copy");
