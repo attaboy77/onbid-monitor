@@ -492,6 +492,10 @@ def apply_schedule(df, cache, today):
     """
     from court_rights import item_key, next_sale, sale_of, schedule_stale
 
+    # court_rights 가 CSV 를 다시 읽으면 날짜 칸이 숫자로 읽힌다. 'YYYYMMDD' 글자를 넣을 수 있게 맞춘다.
+    for col in ("매각기일", "입찰시작", "입찰마감"):
+        if col in df.columns:
+            df[col] = df[col].astype(object)
     sources = []
     for i in df.index:
         row = df.loc[i]

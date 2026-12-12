@@ -106,7 +106,8 @@ import html as html_lib
 
 import court_aee
 import kst
-from court_collect import HEADERS as COURT_HEADERS, land_right_area
+from court_collect import HEADERS as COURT_HEADERS, CATEGORIES as COURT_CATEGORIES, apply_schedule, land_right_area
+from onbid_collect2 import add_rent_columns
 from name_guard import find_names_output, has_hangul, mark_blocked, mask_names_output, report, scan_frame
 from onbid_telegram import INHERIT_RISK_WORDS, SECTIONS, warn
 
@@ -539,9 +540,12 @@ def detail_due(entry, sale, today, failed=None):
     명세서는 매각기일 1주 전까지 작성되므로, 아직 없는 항목은 3일마다, 기일 1주 안쪽이면 날마다 다시 본다.
     failed(목록의 유찰횟수)를 주면 기일내역이 낡았을 때도 다시 받는다 (schedule_stale). 오늘 이미 받은
     항목은 어긋나도 다시 받지 않는다 (사이트가 아직 안 고쳐진 것이므로 다음 날 다시 본다).
+    단, 기일내역이 아예 없는 항목(이 기능 전에 받은 것)은 오늘 받았어도 다시 받는다.
     """
     if not entry or entry.get("sale") != sale:
         return True
+    if failed is not None and entry.get("dxdy") is None:
+        return True         # 기일내역이 생기기 전에 받은 항목은 오늘 받았어도 다시 받는다
     if failed is not None and (entry.get("fetched") or "") < today and schedule_stale(entry, sale, failed):
         return True
     if spec_key(entry.get("spec")):
@@ -879,6 +883,25 @@ def legacy_risk(warning):
     return "물건비고: " + " ".join(words) if words else ""
 
 
+def category_of(path):
+    """CSV 이름 court_{slug}_YYYY-MM-DD.csv → court_collect 의 구분 설정 (취득세율·층별계수). 모르면 오류."""
+    m = re.fullmatch(r"court_([a-z]+)_\d{4}-\d{2}-\d{2}\.csv", Path(path).name)
+    found = [c for c in COURT_CATEGORIES if m and c["slug"] == m.group(1)]
+    if not found:
+        raise ValueError(f"구분을 알 수 없는 CSV: {Path(path).name}")
+    return found[0]
+
+
+def reprice(df, details, stamp, category):
+    """상세 캐시의 기일내역으로 최저매각가 등을 다시 적용하고 수익 컬럼을 그 가격으로 다시 계산한다.
+
+    court_collect 와 같은 함수(apply_schedule, add_rent_columns)를 쓴다. 몇 번 불러도 결과가 같다.
+    """
+    apply_schedule(df, details, stamp)
+    add_rent_columns(df, "감정가", category, min_price_col="최저매각가")
+    return df
+
+
 def process(path, client, cache, details, stamp, rank_col, budget):
     """판정 컬럼을 붙인 DataFrame. 쓰지는 않는다 (main 에서 검사 뒤에 쓴다).
 
@@ -894,6 +917,11 @@ def process(path, client, cache, details, stamp, rank_col, budget):
     for col in ("인수보증금", "선순위임차인수", "등기최선순위일자", "명세서작성일"):
         df[col] = pd.NA
     df["배분요구종기"] = df["배분요구종기"].astype("object")
+
+    # TOP 20 은 명세서 PDF 권리분석을 받을 물건을 정하는 관문이다. 가격이 내려가 올라와야 할 물건이
+    # 옛 순위로 빠지지 않도록, 고르기 전에 지금 캐시의 기일내역으로 가격·수익 컬럼을 맞춘다.
+    category = category_of(path)
+    reprice(df, details, stamp, category)
 
     top = df.sort_values(rank_col, na_position="last").head(TOP_N)
     for idx, row in top.iterrows():
@@ -942,6 +970,9 @@ def process(path, client, cache, details, stamp, rank_col, budget):
             df.at[idx, col] = value
     left = (df.loc[rest.index, "권리확인"] == NOT_CHECKED).sum()
     print(f"  TOP 밖 {len(rest)}건: 캐시로 판정 {cached} · 새로 조회 {fetched} · 미조회 {left}")
+    # 위에서 상세를 새로 받으며 기일내역(dxdy)이 처음 생긴 물건이 있다. court_collect 가 CSV 를 쓴 뒤라
+    # 그대로 두면 옛 가격이 남으므로, 방금 갱신한 상세 캐시로 가격·수익 컬럼을 한 번 더 맞춘다.
+    reprice(df, details, stamp, category)
     return df
 
 
