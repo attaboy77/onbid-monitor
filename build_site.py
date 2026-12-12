@@ -48,7 +48,10 @@ import court_aee
 import name_guard
 import photos
 from court_collect import building_rows
-from court_rights import CACHE_PATH as RIGHTS_CACHE_PATH, DETAIL_CACHE_PATH, item_key, spec_key
+from court_rights import (
+    CACHE_PATH as RIGHTS_CACHE_PATH, DETAIL_CACHE_PATH, DXDY_KIND_NAMES, DXDY_RESULT_NAMES, DXDY_SALE, DXDY_SOLD,
+    DXDY_UNPAID, item_key, spec_key,
+)
 from onbid_telegram import (
     COURT_CASE_SEARCH_URL,
     OUT_DIR,
@@ -389,6 +392,45 @@ def table_html(head, body, cls=""):
             + "</tbody></table></div>")
 
 
+def schedule_section(row, stamp):
+    """기일내역: 상세 캐시의 기일내역(dxdy) 전체를 회차 / 기일 / 최저가 / 결과 표로. 기일내역이 없으면 None.
+
+    경매지가 늘 보여주는 표다. 매각 → 대금 미납 뒤 같은 최저가로 다시 시작하는 재매각도 여기서 보인다.
+    코드·날짜·금액뿐이라 이름이 들어갈 칸이 없다.
+    """
+    try:
+        rows = (CACHES["detail"].get(item_key(row)) or {}).get("dxdy")
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not rows:
+        return None
+    today = "".join(c for c in str(stamp) if c.isdigit())
+    body, n = [], 0
+    for r in rows:
+        kind, rslt = r.get("kind"), r.get("rslt")
+        when = escape(fmt_dt(f"{r.get('ymd') or ''}{r.get('hm') or ''}"))
+        if kind == DXDY_SALE:
+            n += 1
+            label = f"{n}회"
+            price = escape(fmt_won(r.get("price"))) if r.get("price") else ""
+        else:
+            label = f'<span class="hint-in">{escape(DXDY_KIND_NAMES.get(kind, kind or ""))}</span>'
+            price = ""
+        if rslt:
+            result = escape(DXDY_RESULT_NAMES.get(rslt, rslt))
+            if rslt == DXDY_SOLD and r.get("amt"):
+                ratio = f" · 최저가의 {r['amt'] / r['price']:.2f}배" if r.get("price") else ""
+                result += f' <span class="hint-in">{escape(fmt_won(r["amt"]))}{ratio}</span>'
+            if rslt == DXDY_UNPAID:
+                result = f'<span class="risk">{result}</span>'
+        elif kind == DXDY_SALE and (r.get("ymd") or "") >= today:
+            result = "<strong>예정</strong>"
+        else:
+            result = ""
+        body.append([label, when, price, result])
+    return table_html(["회차", "기일", "최저가", "결과"], body, "dxdy")
+
+
 def tenant_section(spec, occupants):
     """임차인현황: 명세서 점유자 표를 전입·확정·보증금·배당요구·대항력으로. 이름은 캐시에도 없다."""
     if spec is None:
@@ -527,7 +569,7 @@ def aee_section(row):
             + "".join(blocks) + toggle + "</div>")
 
 
-def detail_rows(row):
+def detail_rows(row, stamp=""):
     """상세 페이지 본문: [(제목, [(항목, 값 HTML)] 또는 본문 HTML)]."""
     court = row["출처"] == "경매"
     h = escape
@@ -582,6 +624,12 @@ def detail_rows(row):
     failed = row.get("유찰횟수")
     failed = 0 if is_missing(failed) else int(float(failed))
     price.append(("유찰횟수", f'<span class="{"warn" if failed >= 3 else ""}">{failed}회</span>'))
+    unpaid = row.get("대금미납횟수")
+    if court and not is_missing(unpaid) and int(float(unpaid)) > 0:
+        sold = row.get("낙찰횟수")
+        sold_txt = "" if is_missing(sold) else f"낙찰 {int(float(sold))}회 · "
+        price.append(("낙찰·미납 이력", f'<span class="risk">{sold_txt}대금 미납 {int(float(unpaid))}회</span>'
+                      '<div class="hint">낙찰자가 입찰보증금을 포기하고 대금을 내지 않았습니다. 아래 기일내역을 보세요.</div>'))
     if court:
         price.append(("매각기일", h(fmt_dt(row.get("매각기일")))))
         if text(row.get("매각장소")):
@@ -661,8 +709,11 @@ def detail_rows(row):
             rent.append(("판정", h(text(row.get("판정")))))
 
     if court:
-        sections = [("기본 정보", basic), ("가격·일정", price), ("권리관계", rights),
-                    ("임차인현황", tenant_section(spec, occupants))]
+        sections = [("기본 정보", basic), ("가격·일정", price)]
+        schedule = schedule_section(row, stamp)
+        if schedule:
+            sections.append(("기일내역", schedule))
+        sections += [("권리관계", rights), ("임차인현황", tenant_section(spec, occupants))]
         if spec is not None:
             sections.append(("매각물건명세서", spec_rows(spec)))
         sections.append(("건축물현황", building_section(row.get("건물현황"))))
@@ -733,7 +784,7 @@ def render_detail(pid, section_title, row, stamp):
         (rows if isinstance(rows, str) else
          "<dl>" + "".join(f"<dt>{h(k)}</dt><dd>{v}</dd>" for k, v in rows) + "</dl>") +
         "</section>"
-        for title, rows in detail_rows(row)
+        for title, rows in detail_rows(row, stamp)
     )
     links = "".join(
         f'<li><a href="{h(url, quote=True)}" target="_blank" rel="noopener">{h(name)} ↗</a>'
@@ -1185,6 +1236,7 @@ table.t { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-
 table.t th, table.t td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
 table.t th { color: var(--muted); font-size: 12px; font-weight: 600; }
 table.bldg td:nth-child(2), table.bldg td:nth-child(3), table.tenants td:nth-child(3) { text-align: right; }
+table.dxdy td:nth-child(3) { text-align: right; }
 .bdesc { margin: 0 0 6px; color: var(--muted); }
 .card p.hint { margin: 8px 0 0; }
 .card h2 small { color: var(--muted); font-weight: 400; font-size: 12px; }

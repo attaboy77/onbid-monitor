@@ -492,6 +492,18 @@ def spec_key(spec):
 #   01/001 매각 → 02/005 매각불허가 → 같은 최저가로 다시 01.
 DXDY_SALE = "01"        # 매각기일. 02(매각결정기일)·03(대금지급기한)은 입찰 기일이 아니다
 DXDY_FAILED = "002"     # 유찰
+DXDY_SOLD = "001"       # 매각 (낙찰)
+DXDY_UNPAID = "010"     # 미납 — 낙찰자가 입찰보증금을 포기하고 대금을 안 냈다. 물건에 큰 문제가 있다는 신호
+DXDY_KIND_NAMES = {
+    "01": "매각기일", "02": "매각결정기일", "03": "대금지급기한", "04": "대금지급및 배당기일", "05": "배당기일",
+    "06": "일부배당", "07": "일부배당 및 상계", "08": "심문기일", "09": "추가배당기일", "11": "개찰기일",
+}
+DXDY_RESULT_NAMES = {
+    "000": "매각준비", "001": "매각", "002": "유찰", "003": "최고가매각허가결정", "004": "차순위매각허가결정",
+    "005": "최고가매각불허가결정", "006": "차순위매각불허가결정", "007": "기한변경", "008": "추후지정",
+    "009": "납부", "010": "미납", "011": "기한후납부", "012": "상계허가", "013": "진행", "014": "변경",
+    "015": "배당종결", "016": "배당불가", "017": "최고가매각허가취소결정", "018": "차순위매각허가취소결정",
+}
 DXDY_KEYS = {"ymd", "hm", "kind", "rslt", "price", "amt"}
 
 
@@ -519,6 +531,12 @@ def schedule_rows(detail):
             "price": int(price) if isinstance(price, (int, float)) or str(price or "").isdigit() else None,
         })
     return rows
+
+
+def schedule_counts(rows):
+    """기일내역 → (낙찰 횟수, 대금 미납 횟수)."""
+    rows = rows or []
+    return (sum(r.get("rslt") == DXDY_SOLD for r in rows), sum(r.get("rslt") == DXDY_UNPAID for r in rows))
 
 
 def next_sale(rows):

@@ -496,16 +496,20 @@ def apply_schedule(df, cache, today, quiet=False):
     기일내역이 목록과 어긋나면(court_rights.schedule_stale) 오늘 새로 받은 것만 믿는다.
     쓸 수 없으면 목록 값을 두고 '최저가출처' 에 이유를 남긴다. 물건별로 값이 다르다 (같은 사건이라도).
     """
-    from court_rights import item_key, next_sale, sale_of, schedule_stale
+    from court_rights import item_key, next_sale, sale_of, schedule_counts, schedule_stale
 
     # court_rights 가 CSV 를 다시 읽으면 날짜 칸이 숫자로 읽힌다. 'YYYYMMDD' 글자를 넣을 수 있게 맞춘다.
     for col in ("매각기일", "입찰시작", "입찰마감"):
         if col in df.columns:
             df[col] = df[col].astype(object)
-    sources = []
+    sources, sold, unpaid = [], [], []
     for i in df.index:
         row = df.loc[i]
         entry = cache.get(item_key(row))
+        # 낙찰·미납 이력은 과거 기록이라 기일내역이 낡았어도 그대로 센다 (보여주기만 한다)
+        counts = schedule_counts(entry["dxdy"]) if entry and entry.get("dxdy") is not None else (None, None)
+        sold.append(counts[0])
+        unpaid.append(counts[1])
         if not entry or entry.get("dxdy") is None:
             sources.append(SRC_NO_DETAIL)
             continue
@@ -521,6 +525,10 @@ def apply_schedule(df, cache, today, quiet=False):
         df.at[i, "입찰시작"] = df.at[i, "입찰마감"] = upcoming["ymd"] + (upcoming.get("hm") or "")
         sources.append(SRC_SCHEDULE)
     df["최저가출처"] = sources
+    df["낙찰횟수"] = pd.Series(sold, index=df.index, dtype=object)
+    df["대금미납횟수"] = pd.Series(unpaid, index=df.index, dtype=object)
+    if "경고" in df.columns:
+        df["경고"] = [unpaid_warning(w, n) for w, n in zip(df["경고"], unpaid)]
     df["최저가율(%)"] = [round(m / a * 100) if a else None for m, a in zip(df["최저매각가"], df["감정가"])]
     counts = pd.Series(sources, dtype=object).value_counts()
     if not quiet:
@@ -536,6 +544,17 @@ def make_pnu(row):
     if len(dong) != 10 or not m:
         return ""
     return f"{dong}{'2' if m.group(1) else '1'}{int(m.group(2)):04d}{int(m.group(3) or 0):04d}"
+
+
+UNPAID_WARN_RE = re.compile(r"\s*🔴 대금미납\d+회")
+
+
+def unpaid_warning(warning, unpaid):
+    """'경고' 에 대금 미납 이력을 붙인다 ('🔴 대금미납2회'). 몇 번 불러도 같은 결과 (court_rights 가 다시 부른다)."""
+    base = UNPAID_WARN_RE.sub("", "" if pd.isna(warning) else str(warning)).strip()
+    if unpaid:
+        return f"🔴 대금미납{int(unpaid)}회" + (" " + base if base else "")
+    return base
 
 
 def warn_label(failed, remark):
