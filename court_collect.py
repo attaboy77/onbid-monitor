@@ -107,12 +107,17 @@ def _onbid(label):
 
 # 구분별 조건. 구분 이름·slug·취득세율·층별계수 사용 여부는 온비드 설정을 그대로 따르고,
 # 용도코드와 가격 조건(최저매각가 상한)만 경매용으로 덮어쓴다.
+# 상한이 둘인 이유: 목록 API 의 최저매각가는 직전 기일 가격이라 유찰 1회 이상이면 25~43% 높다.
+# 최종 상한으로 바로 거르면 실제로는 상한 안인 물건이 빠지므로, 질의·1차는 넉넉히(÷0.7) 받고
+# 기일내역으로 가격을 교정한 뒤(fill_details → apply_schedule) 최종 상한으로 거른다 (build_dataframe).
+# 0.7 은 받을 범위를 정하는 데만 쓴다. 저장되는 가격은 반드시 기일내역 값이다.
 CATEGORIES = [
     {
         **_onbid("상가"),
         "mcl": "21100",             # 상업용및업무용
         "scl": None,                # 소분류 전체 (근린생활시설·판매·업무 등)
-        "max_min_price": 500_000_000,
+        "max_min_price": 715_000_000,           # 질의·1차 상한 (= 최종 ÷ 0.7)
+        "final_max_min_price": 500_000_000,     # 기일내역으로 가격을 교정한 뒤의 최종 상한
         "first_seen": "court_commercial_first_seen.json",
     },
     {
@@ -121,7 +126,8 @@ CATEGORIES = [
         # 단독, 다가구, 아파트, 연립, 다세대, 빌라
         # (다중주택·기숙사·상가주택·오피스텔·주상복합 제외)
         "scl": {"20101", "20102", "20104", "20105", "20106", "20108"},
-        "max_min_price": 100_000_000,
+        "max_min_price": 143_000_000,
+        "final_max_min_price": 100_000_000,
         "first_seen": "court_residential_first_seen.json",
     },
 ]
@@ -483,7 +489,7 @@ SRC_NO_UPCOMING = "목록(예정 기일 없음)"    # 기일내역에 아직 안
 SRC_STALE = "목록(기일내역 낡음)"           # 기일내역이 목록의 매각기일·유찰횟수와 어긋나는데 오늘 다시 받지 못했다
 
 
-def apply_schedule(df, cache, today):
+def apply_schedule(df, cache, today, quiet=False):
     """최저매각가·매각기일을 상세 캐시의 기일내역 '아직 안 열린 매각기일' 로 바꾸고 최저가율을 다시 계산한다.
 
     목록 API 의 minmaePrice 는 직전에 열린 기일의 가격이라 유찰 1회 이상이면 한 회차 뒤처진다.
@@ -516,8 +522,9 @@ def apply_schedule(df, cache, today):
         sources.append(SRC_SCHEDULE)
     df["최저가출처"] = sources
     df["최저가율(%)"] = [round(m / a * 100) if a else None for m, a in zip(df["최저매각가"], df["감정가"])]
-    counts = pd.Series(sources).value_counts()
-    print("  최저매각가 출처: " + " · ".join(f"{k} {v}" for k, v in counts.items()))
+    counts = pd.Series(sources, dtype=object).value_counts()
+    if not quiet:
+        print("  최저매각가 출처: " + " · ".join(f"{k} {v}" for k, v in counts.items()))
     return df
 
 
@@ -627,10 +634,15 @@ def build_dataframe(raw_rows, category):
         df = df[df["_scl"].isin(category["scl"])]
         print(f"  {label} 소분류만: {before} → {len(df)}")
 
-    cap = category["max_min_price"]
+    cap, final_cap = category["max_min_price"], category["final_max_min_price"]
     before = len(df)
     df = df[df["최저매각가"].between(1, cap)]
-    print(f"  최저매각가 {cap:,}원 이하: {before} → {len(df)}")
+    print(f"  최저매각가 {cap:,}원 이하 (1차): {before} → {len(df)}")
+
+    # 유찰 0회는 최저가 = 감정가라 목록 가격이 이미 정확하다. 상세 없이 최종 상한으로 바로 거른다.
+    before = len(df)
+    df = df[(df["유찰횟수"] > 0) | (df["최저매각가"] <= final_cap)]
+    print(f"  유찰 0회는 최종 상한 {final_cap:,}원으로: {before} → {len(df)}")
 
     before = len(df)
     if EXCLUDE_SHARE:
@@ -645,17 +657,40 @@ def build_dataframe(raw_rows, category):
     if df.empty:
         return df
 
-    # 최저매각가는 상세의 기일내역으로 바꾼 뒤(fill_details → apply_schedule) 수익 컬럼을 계산한다.
-    # 상세를 못 채우면 목록 값 그대로이고 '최저가출처' 에 그렇게 남는다.
+    # 상세 캐시에 이미 믿을 만한 기일내역이 있고 그 가격이 최종 상한을 넘는 물건은 다시 받지 않는다.
+    df = drop_known_over_cap(df, final_cap)
+
+    # 최저매각가는 상세의 기일내역으로 바꾼 뒤(fill_details → apply_schedule) 최종 상한으로 거르고
+    # 수익 컬럼을 계산한다. 상세를 못 채우면 목록 값 그대로이고 '최저가출처' 에 그렇게 남는다.
     df["최저가출처"] = SRC_NO_DETAIL
     try:
         df = fill_details(df)
     except Exception as exc:   # 상세는 부가 정보라 실패해도 물건 수집 결과는 저장한다
         print(f"  ! 물건 상세 채우기 실패, 건너뜁니다 ({type(exc).__name__}: {str(exc)[:120]})")
 
+    before = len(df)
+    df = df[df["최저매각가"].between(1, final_cap)].copy()
+    print(f"  교정 후 최저매각가 {final_cap:,}원 이하 (최종): {before} → {len(df)}")
+    if df.empty:
+        return df
+
     # 온비드와 같은 식으로 계산하되, 가정낙찰가는 max(최저매각가 × 1.05, 감정가 × 70%) 로 잡는다.
     add_rent_columns(df, "감정가", category, min_price_col="최저매각가")
     return df
+
+
+def drop_known_over_cap(df, final_cap):
+    """상세 캐시의 기일내역(apply_schedule 이 믿는 것만)으로 이미 최종 상한을 넘는 물건을 뺀다.
+
+    한 번 받아 상한 밖으로 확인된 물건이 날마다 상세 조회 한도(DETAIL_FETCH_MAX)를 쓰지 않게 한다.
+    기일내역이 낡았으면(매각기일·유찰횟수가 바뀜) 빼지 않고 다시 받는다.
+    """
+    from court_rights import load_detail_cache
+
+    probe = apply_schedule(df.copy(), load_detail_cache(), kst.today(), quiet=True)
+    over = (probe["최저가출처"] == SRC_SCHEDULE) & (probe["최저매각가"] > final_cap)
+    print(f"  기일내역으로 이미 최종 상한 초과인 물건 제외: {len(df)} → {len(df) - int(over.sum())}")
+    return df[~over].copy()
 
 
 # ---------------------------------------------------------------------------

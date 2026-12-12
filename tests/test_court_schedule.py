@@ -157,6 +157,27 @@ def test_stale_not_used_unless_fetched_today():
     assert df.loc[1, "최저가출처"] == court_collect.SRC_SCHEDULE
 
 
+def test_sale_amount_captured():
+    """dspslAmt → amt. 고정 자료는 모두 None/0 이라 None. 매각된 회차의 금액은 정수로 담긴다."""
+    for key, *_ in CASES:
+        assert all(r["amt"] is None for r in rows_of(key)), key
+    sold = {"gdsDspslDxdyLst": [
+        {"dxdyYmd": "20260623", "dxdyHm": "1000", "auctnDxdyKndCd": "01", "auctnDxdyRsltCd": "001",
+         "tsLwsDspslPrc": 160153000, "dspslAmt": 171000000},
+        {"dxdyYmd": "20260630", "dxdyHm": "1400", "auctnDxdyKndCd": "02", "auctnDxdyRsltCd": "003",
+         "tsLwsDspslPrc": None, "dspslAmt": 0},
+        {"dxdyYmd": "20260701", "dxdyHm": "1000", "auctnDxdyKndCd": "01", "auctnDxdyRsltCd": "002",
+         "tsLwsDspslPrc": 1, "dspslAmt": "171000000"},
+    ]}
+    rows = schedule_rows(sold)
+    assert [r["amt"] for r in rows] == [171_000_000, None, 171_000_000]
+    assert set(rows[0]) == {"ymd", "hm", "kind", "rslt", "price", "amt"}
+    entry = {"dxdy": rows, "sale": "", "fetched": TODAY, "used": TODAY}
+    assert validate_detail_cache({"고양지원|2025타경1|1": entry}) == []
+    entry["dxdy"][0]["amt"] = "171000000"                # 글자 금액은 캐시에 들어가면 안 된다
+    assert validate_detail_cache({"고양지원|2025타경1|1": entry})
+
+
 def test_cache_validates():
     df = frame()
     cache = cache_for(df)

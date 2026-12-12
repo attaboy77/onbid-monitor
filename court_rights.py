@@ -477,11 +477,30 @@ def spec_key(spec):
 # 기일내역 (gdsDspslDxdyLst). 목록 API 의 최저매각가(minmaePrice)는 '직전에 열린 기일의 가격'이라
 # 유찰 1회 이상이면 한 회차 뒤처진다. 다음 기일의 진짜 최저가는 상세 응답의 기일내역에만 있다.
 # 저감률(20%·30%)로 계산하지 않는다: 변경·연기된 사건이 있어 법원별 패턴 일치율이 78~91% 뿐이다.
-# 행 하나: ymd 기일(YYYYMMDD) · hm 시각(HHMM) · kind 01 매각기일 / 02 매각결정기일 ·
-#          rslt 결과코드 (002 유찰, 아직 안 열렸으면 None) · price 그 회차 최저매각가
-DXDY_SALE = "01"        # 매각기일. 02(매각결정기일)는 입찰 기일이 아니다
+# 행 하나: ymd 기일(YYYYMMDD) · hm 시각(HHMM) · kind 기일종류 · rslt 결과코드 (아직 안 열렸으면 None) ·
+#          price 그 회차 최저매각가 · amt 매각가(dspslAmt, 매각된 회차만. 없거나 0 이면 None)
+# amt 는 '유찰 n회 물건이 최저가의 몇 배에 팔리는가' 를 실측해 가정낙찰가 상한(MIN_PRICE_CAP)을 정하려고 담는다.
+#
+# 코드 이름은 사이트 화면(PGJ15BM01)이 쓰는 공통코드 조회 /pgj/scframe/lib/sccd/list.on 의 공식 값이다 (2026-12-12 조회).
+#   기일종류 PGJ-AUCTN_DXDY_KND_CD : 01 매각기일 · 02 매각결정기일 · 03 대금지급기한 · 04 대금지급및 배당기일 ·
+#            05 배당기일 · 06 일부배당 · 07 일부배당 및 상계 · 08 심문기일 · 09 추가배당기일 · 11 개찰기일
+#   결과코드 LJH-AUCTN_DXDY_RSLT_CD : 000 매각준비 · 001 매각 · 002 유찰 · 003 최고가매각허가결정 ·
+#            004 차순위매각허가결정 · 005 최고가매각불허가결정 · 006 차순위매각불허가결정 · 007 기한변경 ·
+#            008 추후지정 · 009 납부 · 010 미납 · 011 기한후납부 · 012 상계허가 · 013 진행 · 014 변경 ·
+#            015 배당종결 · 016 배당불가 · 017 최고가매각허가취소결정 · 018 차순위매각허가취소결정
+#   캐시에서 실제로 본 흐름: 01/001 매각 → 02/003 매각허가 → 03/010 대금 미납 → 같은 최저가로 다시 01 (재매각).
+#   01/001 매각 → 02/005 매각불허가 → 같은 최저가로 다시 01.
+DXDY_SALE = "01"        # 매각기일. 02(매각결정기일)·03(대금지급기한)은 입찰 기일이 아니다
 DXDY_FAILED = "002"     # 유찰
-DXDY_KEYS = {"ymd", "hm", "kind", "rslt", "price"}
+DXDY_KEYS = {"ymd", "hm", "kind", "rslt", "price", "amt"}
+
+
+def _amount(value):
+    """금액 칸 → 양의 정수. 없거나 0 이면 None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value) if value > 0 else None
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() and int(text) > 0 else None
 
 
 def schedule_rows(detail):
@@ -492,6 +511,7 @@ def schedule_rows(detail):
             continue
         price = d.get("tsLwsDspslPrc")
         rows.append({
+            "amt": _amount(d.get("dspslAmt")),
             "ymd": re.sub(r"\D", "", str(d.get("dxdyYmd") or ""))[:8],
             "hm": re.sub(r"\D", "", str(d.get("dxdyHm") or ""))[:4],
             "kind": str(d["auctnDxdyKndCd"]) if d.get("auctnDxdyKndCd") is not None else None,
@@ -591,7 +611,7 @@ def validate_detail_cache(cache):
                 for r in dxdy:
                     if not (re.fullmatch(r"\d{8}|", str(r.get("ymd", ""))) and re.fullmatch(r"\d{4}|", str(r.get("hm", "")))
                             and all(r.get(k) is None or re.fullmatch(r"\d{1,4}", str(r[k])) for k in ("kind", "rslt"))
-                            and (r.get("price") is None or isinstance(r["price"], int))):
+                            and all(r.get(k) is None or isinstance(r[k], int) for k in ("price", "amt"))):
                         problems.append(f"{where}: dxdy 값 형식이 다름")
                         break
         if entry.get("area") is not None and not isinstance(entry["area"], (int, float)):
