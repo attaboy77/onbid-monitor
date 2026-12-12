@@ -50,8 +50,9 @@ import photos
 from court_collect import building_rows
 from court_rights import (
     CACHE_PATH as RIGHTS_CACHE_PATH, DETAIL_CACHE_PATH, DXDY_KIND_NAMES, DXDY_RESULT_NAMES, DXDY_SALE, DXDY_SOLD,
-    DXDY_UNPAID, item_key, spec_key,
+    DXDY_UNPAID, DEPOSIT_UNKNOWN, DEPOSIT_UNKNOWN_WARN, OVER_APPRAISAL_WARN, item_key, spec_key,
 )
+LIST_HIDDEN_WARNINGS = (OVER_APPRAISAL_WARN, DEPOSIT_UNKNOWN_WARN)
 from onbid_telegram import (
     COURT_CASE_SEARCH_URL,
     OUT_DIR,
@@ -145,6 +146,9 @@ def to_record(row):
         "pyRentT": fmt_man(row.get("평당필요월세")),
         "flRent": num(row.get("1층환산 평당필요월세")),
         "flRentT": fmt_man(row.get("1층환산 평당필요월세")),
+        # 감정가대비 = (가정낙찰가 + 인수보증금) ÷ 감정가. 보증금을 모르면 숫자 없이 '보증금 모름' (정렬은 맨 뒤)
+        "apprRatio": appr_ratio(row),
+        "apprRatioT": appr_ratio_text(row),
         "failed": 0 if is_missing(failed) else int(failed),
         "deadline": deadline,
         "verdict": "" if is_missing(row.get("판정")) else str(row.get("판정")),
@@ -154,11 +158,32 @@ def to_record(row):
         "unverified": court and is_unverified(row),
         "tenant": ", ".join(parts["tenant"]),
         "rights": ", ".join(parts["rights"]),
-        "other": " ".join(parts["other"]),
+        # 감정가초과매입·인수보증금미상 문구는 목록 셀에 넣지 않는다 (칸이 넓어져 표가 넘친다).
+        # 목록에는 '감정가대비' 칸이 같은 내용을 보여주고, 문구는 상세페이지·텔레그램·CSV 경고 칸에 남는다.
+        "other": " ".join(t for t in parts["other"] if not t.startswith(LIST_HIDDEN_WARNINGS)),
         "new": str(row.get("신규") or "") == "Y",
         "hold": str(row.get("_보류") or ""),   # 계산 보류 사유 (onbid_telegram.hold_reasons)
         "thumb": (row.get("_사진") or {}).get("thumb", ""),
     }
+
+
+def appr_ratio(row):
+    """감정가대비 숫자. 보증금을 모르거나 값이 없으면 None."""
+    v = row.get("감정가대비")
+    if is_missing(v) or str(v).strip() == DEPOSIT_UNKNOWN:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def appr_ratio_text(row):
+    v = row.get("감정가대비")
+    if not is_missing(v) and str(v).strip() == DEPOSIT_UNKNOWN:
+        return "모름"          # 목록 칸 폭을 줄이려고 짧게. 상세페이지는 '보증금 모름' 으로 쓴다
+    r = appr_ratio(row)
+    return "-" if r is None else f"{r:.2f}배"
 
 
 def page_id(row, used):
@@ -699,6 +724,19 @@ def detail_rows(row, stamp=""):
         coef = row.get("층별계수")
         coef_txt = "" if is_missing(coef) else f' <span class="hint-in">(층별계수 {float(coef):g})</span>'
         rent.append(("1층환산 평당", f"<strong>{h(fmt_man(row.get('1층환산 평당필요월세')))}</strong>{coef_txt}"))
+    if court and "실질매입가" in row and not is_missing(row.get("실질매입가")):
+        real = row.get("실질매입가")
+        unknown = str(real).strip() == DEPOSIT_UNKNOWN
+        rent.append(("실질매입가", ('<span class="warn">보증금 모름</span>'
+                                   '<div class="hint">임차인 인수 위험이 있는데 인수보증금을 알 수 없습니다. 0원으로 보면 안 됩니다.</div>')
+                     if unknown else h(fmt_won(real)) + ' <span class="hint-in">(가정낙찰가 + 인수보증금)</span>'))
+        r = appr_ratio(row)
+        if unknown:
+            rent.append(("감정가대비", '<span class="warn">보증금 모름</span>'))
+        elif r is not None:
+            cls = "risk" if r > 1 else ""
+            note = " · 감정가보다 비싸게 사는 셈" if r > 1 else ""
+            rent.append(("감정가대비", f'<span class="{cls}">{r:.2f}배{note}</span>'))
     if court:
         rent.append(("계산 기준가", h(fmt_won(row.get("가정낙찰가"))) +
                      ' <span class="hint-in">(최저가×1.05 와 감정가×70% 중 큰 값)</span>'))
@@ -947,6 +985,7 @@ tr.risk2 td:first-child { box-shadow: inset 3px 0 var(--rights-text); }
 .b-경매 { color: #0b7c86; border-color: currentColor; }
 .new { color: var(--new); font-weight: 700; font-size: 11px; margin-left: 4px; }
 .warnN { color: var(--warn); font-weight: 700; }
+.unk { color: var(--muted); font-size: 12px; }
 .empty { padding: 32px; text-align: center; color: var(--muted); }
 tr.holdhead td { background: var(--bg); color: var(--warn); font-weight: 700; padding-top: 14px; white-space: normal; }
 tr.held td { color: var(--muted); }
@@ -1016,6 +1055,8 @@ const COLS = [
   { key: "py", label: "전유평", n: true },
   { key: "appraisal", label: "감정가", n: true },
   { key: "price", label: "최저/가정낙찰", n: true },
+  // (가정낙찰가 + 인수보증금) ÷ 감정가. 1 을 넘으면 감정가보다 비싸게 사는 셈. 순위에는 쓰지 않는다
+  { key: "apprRatio", label: "감정가대비", n: true },
   { key: "rent", label: "필요월세", n: true },
   { key: "pyRent", label: "평당필요월세", n: true },
   { key: "flRent", label: "1층환산 평당", n: true, onlyCommercial: true },
@@ -1074,6 +1115,7 @@ function cell(c, it) {
     case "py": return `<td class="n">${k}${it.py == null ? "-" : it.py.toFixed(1) + "평"}</td>`;
     case "appraisal": return `<td class="n">${k}${esc(it.appraisalT)}</td>`;
     case "price": return `<td class="n">${k}${esc(it.priceT)}</td>`;
+    case "apprRatio": return `<td class="n">${k}<span class="${it.apprRatio > 1 ? "warnN" : (it.apprRatioT === "모름" ? "unk" : "")}">${esc(it.apprRatioT)}</span></td>`;
     case "rent": return `<td class="n">${k}${esc(it.rentT)}</td>`;
     case "pyRent": return `<td class="n">${k}${esc(it.pyRentT)}</td>`;
     case "flRent": return `<td class="n">${k}${esc(it.flRentT)}</td>`;

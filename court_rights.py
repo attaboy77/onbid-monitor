@@ -921,6 +921,63 @@ def legacy_risk(warning):
     return "물건비고: " + " ".join(words) if words else ""
 
 
+# 실질매입가 = 가정낙찰가 + 인수보증금. 대항력 있는 선순위 임차인의 보증금은 낙찰자가 떠안는 돈이다.
+# 필요월세·순위에는 넣지 않고 표에 보여주기만 한다. 보증금을 모르는 물건(인수위험이 있거나 선순위 임차인이
+# 있는데 인수보증금이 0·빈칸)은 0 을 금액으로 쓰면 가장 싸 보이므로 숫자 대신 DEPOSIT_UNKNOWN 을 쓴다.
+DEPOSIT_UNKNOWN = "보증금 모름"
+# 경고 문구 둘. 목록 표의 셀에는 넣지 않고 '경고' 칸·상세페이지·텔레그램에만 보인다 (build_site.LIST_HIDDEN_WARNINGS)
+#   감정가초과매입(N배): 인수보증금을 알고(> 0) 실질매입가가 감정가를 넘을 때. 유찰 0회 물건이 공식의
+#                       5% 가산(최저가 × 1.05)만으로 1 을 넘는 것은 위험이 아니라 헛경고라 뺀다.
+#   인수보증금미상     : 보증금을 모르는 물건. 얼마를 떠안을지 모르므로 더 위험하다.
+OVER_APPRAISAL_WARN = "감정가초과매입"
+DEPOSIT_UNKNOWN_WARN = "인수보증금미상"
+DEPOSIT_WARN_RE = re.compile(r"\s*🔴 (?:감정가초과매입\([\d.]+배\)|인수보증금미상)")
+
+
+def deposit_unknown(row):
+    """보증금을 모르는 물건인지: (인수위험 있음 또는 선순위임차인수 ≥ 1) 이고 인수보증금이 0 또는 빈칸."""
+    risk = str(row.get("인수위험") if not pd.isna(row.get("인수위험")) else "").strip()
+    seniors = pd.to_numeric(row.get("선순위임차인수"), errors="coerce")
+    deposit = pd.to_numeric(row.get("인수보증금"), errors="coerce")
+    has_tenant_risk = bool(risk) or (not pd.isna(seniors) and seniors >= 1)
+    return has_tenant_risk and (pd.isna(deposit) or deposit <= 0)
+
+
+def add_deposit_columns(df):
+    """'실질매입가'·'감정가대비' 를 붙이고 '경고' 앞에 문구를 단다. 몇 번 불러도 결과가 같다.
+
+    - 보증금을 모르면 두 칸 모두 '보증금 모름' (숫자를 넣지 않는다) + '🔴 인수보증금미상'
+    - 인수보증금 > 0 이고 감정가대비 > 1 이면 '🔴 감정가초과매입(N배)'
+    """
+    real, ratio, warns = [], [], []
+    for _, row in df.iterrows():
+        base = DEPOSIT_WARN_RE.sub("", "" if pd.isna(row.get("경고")) else str(row.get("경고"))).strip()
+        bid = pd.to_numeric(row.get("가정낙찰가"), errors="coerce")
+        appraisal = pd.to_numeric(row.get("감정가"), errors="coerce")
+        if deposit_unknown(row):
+            real.append(DEPOSIT_UNKNOWN)
+            ratio.append(DEPOSIT_UNKNOWN)
+            warns.append(f"🔴 {DEPOSIT_UNKNOWN_WARN}" + (" " + base if base else ""))
+            continue
+        if pd.isna(bid):
+            real.append(None)
+            ratio.append(None)
+            warns.append(base)
+            continue
+        deposit = pd.to_numeric(row.get("인수보증금"), errors="coerce")
+        total = int(bid) + (0 if pd.isna(deposit) else int(deposit))
+        r = round(total / appraisal, 2) if not pd.isna(appraisal) and appraisal > 0 else None
+        real.append(total)
+        ratio.append(r)
+        over = r is not None and r > 1 and not pd.isna(deposit) and deposit > 0
+        warns.append(f"🔴 {OVER_APPRAISAL_WARN}({r:.2f}배)" + (" " + base if base else "") if over else base)
+    df["실질매입가"] = pd.Series(real, index=df.index, dtype=object)
+    df["감정가대비"] = pd.Series(ratio, index=df.index, dtype=object)
+    if "경고" in df.columns:
+        df["경고"] = warns
+    return df
+
+
 def category_of(path):
     """CSV 이름 court_{slug}_YYYY-MM-DD.csv → court_collect 의 구분 설정 (취득세율·층별계수). 모르면 오류."""
     m = re.fullmatch(r"court_([a-z]+)_\d{4}-\d{2}-\d{2}\.csv", Path(path).name)
@@ -1011,6 +1068,8 @@ def process(path, client, cache, details, stamp, rank_col, budget):
     # 위에서 상세를 새로 받으며 기일내역(dxdy)이 처음 생긴 물건이 있다. court_collect 가 CSV 를 쓴 뒤라
     # 그대로 두면 옛 가격이 남으므로, 방금 갱신한 상세 캐시로 가격·수익 컬럼을 한 번 더 맞춘다.
     reprice(df, details, stamp, category)
+    # 인수보증금은 판정이 끝나야 알 수 있다. 보여주기만 한다 (순위·필요월세에는 넣지 않는다).
+    add_deposit_columns(df)
     return df
 
 
