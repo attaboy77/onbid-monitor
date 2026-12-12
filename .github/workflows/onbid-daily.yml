@@ -71,6 +71,13 @@ jobs:
         continue-on-error: true
         run: python court_rights.py
 
+      - name: 1-4) 법원경매 매각결과 수집 (court_sales.py)
+        # 최근 7일 매각된 물건의 (최저가, 낙찰가, 유찰횟수, 용도·지역 코드)를 data/court_sales_cache.json 에 쌓는다.
+        # 가정낙찰가 상한(MIN_PRICE_CAP)을 실측으로 정하기 위한 자료. 숫자·코드만 담는다 (하루 10~20요청).
+        # 실패해도 다른 단계에는 영향이 없다.
+        continue-on-error: true
+        run: python court_sales.py
+
       - name: 2) 상세정보 조회 (onbid_detail.py)
         # API 장애로 상세조회가 전부 실패해도 스크립트는 경고만 남기고 목록 데이터로 CSV를 만든다.
         # 예기치 못한 오류로 죽더라도 경매 데이터와 웹페이지는 나가도록 여기서도 건다.

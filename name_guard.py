@@ -366,6 +366,15 @@ def scan_files(stamp):
         else:
             problems += [f"{court_aee.AEE_CACHE_PATH.name} {p}" for p in court_aee.validate(aee)]
 
+    import court_sales
+    if court_sales.CACHE_PATH.exists():
+        try:
+            sales = json.loads(court_sales.CACHE_PATH.read_text(encoding="utf-8"))
+        except ValueError:
+            problems.append(f"{court_sales.CACHE_PATH.name}: JSON 을 읽지 못함")
+        else:
+            problems += [f"{court_sales.CACHE_PATH.name} {p}" for p in court_sales.validate(sales)]
+
     for path in sorted(OUT_DIR.glob("*_first_seen.json")):
         problems += [f"{path.name} {p}" for p in validate_first_seen(path)]
     return problems
