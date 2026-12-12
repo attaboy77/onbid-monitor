@@ -473,17 +473,76 @@ def spec_key(spec):
     return None
 
 
+# 기일내역 (gdsDspslDxdyLst). 목록 API 의 최저매각가(minmaePrice)는 '직전에 열린 기일의 가격'이라
+# 유찰 1회 이상이면 한 회차 뒤처진다. 다음 기일의 진짜 최저가는 상세 응답의 기일내역에만 있다.
+# 저감률(20%·30%)로 계산하지 않는다: 변경·연기된 사건이 있어 법원별 패턴 일치율이 78~91% 뿐이다.
+# 행 하나: ymd 기일(YYYYMMDD) · hm 시각(HHMM) · kind 01 매각기일 / 02 매각결정기일 ·
+#          rslt 결과코드 (002 유찰, 아직 안 열렸으면 None) · price 그 회차 최저매각가
+DXDY_SALE = "01"        # 매각기일. 02(매각결정기일)는 입찰 기일이 아니다
+DXDY_FAILED = "002"     # 유찰
+DXDY_KEYS = {"ymd", "hm", "kind", "rslt", "price"}
+
+
+def schedule_rows(detail):
+    """상세 응답 → 기일내역 행 목록 (이름이 들어가는 칸은 담지 않는다)."""
+    rows = []
+    for d in detail.get("gdsDspslDxdyLst") or []:
+        if not isinstance(d, dict):
+            continue
+        price = d.get("tsLwsDspslPrc")
+        rows.append({
+            "ymd": re.sub(r"\D", "", str(d.get("dxdyYmd") or ""))[:8],
+            "hm": re.sub(r"\D", "", str(d.get("dxdyHm") or ""))[:4],
+            "kind": str(d["auctnDxdyKndCd"]) if d.get("auctnDxdyKndCd") is not None else None,
+            "rslt": str(d["auctnDxdyRsltCd"]) if d.get("auctnDxdyRsltCd") not in (None, "") else None,
+            "price": int(price) if isinstance(price, (int, float)) or str(price or "").isdigit() else None,
+        })
+    return rows
+
+
+def next_sale(rows):
+    """아직 안 열린 매각기일 중 가장 이른 행. 없으면 None.
+
+    대상: kind == '01' 이고 rslt 가 없는 행 (가격이 있는 것만). kind '02' 매각결정기일은 뺀다.
+    """
+    upcoming = [r for r in rows or [] if r.get("kind") == DXDY_SALE and r.get("rslt") is None
+                and r.get("ymd") and r.get("price")]
+    return min(upcoming, key=lambda r: (r["ymd"], r.get("hm") or "")) if upcoming else None
+
+
+def schedule_stale(entry, sale, failed):
+    """기일내역 캐시가 목록과 어긋나 다시 받아야 하는지.
+
+    - 기일내역이 아예 없다 (이 기능 전에 받은 항목)
+    - 캐시의 예정 매각기일이 목록의 매각기일과 다르다
+    - 캐시의 유찰 행 수가 목록의 유찰횟수와 다르다
+    """
+    rows = (entry or {}).get("dxdy")
+    if rows is None:
+        return True
+    upcoming = next_sale(rows)
+    if (upcoming or {}).get("ymd") != sale:
+        return True
+    if failed is not None and sum(r.get("rslt") == DXDY_FAILED for r in rows) != int(failed):
+        return True
+    return False
+
+
 def detail_entry(detail, sale, today):
-    return {"area": land_right_area(detail), "spec": spec_summary(detail), "sale": sale,
-            "fetched": today, "used": today}
+    return {"area": land_right_area(detail), "spec": spec_summary(detail), "dxdy": schedule_rows(detail),
+            "sale": sale, "fetched": today, "used": today}
 
 
-def detail_due(entry, sale, today):
+def detail_due(entry, sale, today, failed=None):
     """상세를 (다시) 받아야 하는지. 명세서가 이미 있는 항목은 다시 받지 않는다 (TOP 20 은 따로 날마다 받는다).
 
     명세서는 매각기일 1주 전까지 작성되므로, 아직 없는 항목은 3일마다, 기일 1주 안쪽이면 날마다 다시 본다.
+    failed(목록의 유찰횟수)를 주면 기일내역이 낡았을 때도 다시 받는다 (schedule_stale). 오늘 이미 받은
+    항목은 어긋나도 다시 받지 않는다 (사이트가 아직 안 고쳐진 것이므로 다음 날 다시 본다).
     """
     if not entry or entry.get("sale") != sale:
+        return True
+    if failed is not None and (entry.get("fetched") or "") < today and schedule_stale(entry, sale, failed):
         return True
     if spec_key(entry.get("spec")):
         return False
@@ -517,9 +576,20 @@ def validate_detail_cache(cache):
         where = f"항목 {n}"
         if not DETAIL_KEY_RE.fullmatch(key) or find_names_output(key):
             problems.append(f"{where}: 키 형식이 다름")
-        if not isinstance(entry, dict) or set(entry) - {"area", "spec", "sale", "fetched", "used"}:
+        if not isinstance(entry, dict) or set(entry) - {"area", "spec", "dxdy", "sale", "fetched", "used"}:
             problems.append(f"{where}: 허용되지 않은 키")
             continue
+        dxdy = entry.get("dxdy")
+        if dxdy is not None:
+            if not isinstance(dxdy, list) or any(not isinstance(r, dict) or set(r) - DXDY_KEYS for r in dxdy):
+                problems.append(f"{where}: dxdy 형식이 다름")
+            else:
+                for r in dxdy:
+                    if not (re.fullmatch(r"\d{8}|", str(r.get("ymd", ""))) and re.fullmatch(r"\d{4}|", str(r.get("hm", "")))
+                            and all(r.get(k) is None or re.fullmatch(r"\d{1,4}", str(r[k])) for k in ("kind", "rslt"))
+                            and (r.get("price") is None or isinstance(r["price"], int))):
+                        problems.append(f"{where}: dxdy 값 형식이 다름")
+                        break
         if entry.get("area") is not None and not isinstance(entry["area"], (int, float)):
             problems.append(f"{where}: area 가 숫자가 아님")
         for k in ("fetched", "used"):

@@ -377,7 +377,10 @@ def fill_details(df):
     keys = [item_key(r) for _, r in df.iterrows()]
     sales = [sale_of(r) for _, r in df.iterrows()]
     # 매각기일이 가까운 것부터 (한도에 걸려도 곧 입찰할 물건이 먼저 채워진다)
-    due = sorted((s, i) for i, k, s in zip(df.index, keys, sales) if detail_due(cache.get(k), s, today))
+    # 기일내역(최저매각가)이 목록과 어긋난 물건도 다시 받는다 (court_rights.schedule_stale)
+    fails_n = [int(f) for f in df["유찰횟수"]]
+    due = sorted((s, i) for i, k, s, f in zip(df.index, keys, sales, fails_n)
+                 if detail_due(cache.get(k), s, today, failed=f))
 
     # 사진이 아직 없는 사건: 사건마다 물건 하나. 이것을 먼저 받고, 그다음 상세가 받을 때가 된 물건.
     photo_need = []
@@ -445,6 +448,7 @@ def fill_details(df):
             time.sleep(0.5)
 
     df["대지권면적"] = [cache.get(k, {}).get("area") for k in keys]
+    apply_schedule(df, cache, today)
     for k in keys:
         if k in cache:
             cache[k]["used"] = today
@@ -469,6 +473,47 @@ def fill_details(df):
 
     with_spec = sum(1 for k in keys if (cache.get(k, {}).get("spec") or {}).get("작성일"))
     print(f"  대지권 면적: {df['대지권면적'].notna().sum()}/{len(df)}건 · 명세서 있음: {with_spec}/{len(df)}건")
+    return df
+
+
+# '최저가출처' 값. 목록 값을 그대로 쓴 물건 수를 셀 수 있게 남긴다.
+SRC_SCHEDULE = "기일내역"
+SRC_NO_DETAIL = "목록(상세 없음)"           # 상세를 아직 못 받았다
+SRC_NO_UPCOMING = "목록(예정 기일 없음)"    # 기일내역에 아직 안 열린 매각기일이 없다
+SRC_STALE = "목록(기일내역 낡음)"           # 기일내역이 목록의 매각기일·유찰횟수와 어긋나는데 오늘 다시 받지 못했다
+
+
+def apply_schedule(df, cache, today):
+    """최저매각가·매각기일을 상세 캐시의 기일내역 '아직 안 열린 매각기일' 로 바꾸고 최저가율을 다시 계산한다.
+
+    목록 API 의 minmaePrice 는 직전에 열린 기일의 가격이라 유찰 1회 이상이면 한 회차 뒤처진다.
+    기일내역이 목록과 어긋나면(court_rights.schedule_stale) 오늘 새로 받은 것만 믿는다.
+    쓸 수 없으면 목록 값을 두고 '최저가출처' 에 이유를 남긴다. 물건별로 값이 다르다 (같은 사건이라도).
+    """
+    from court_rights import item_key, next_sale, sale_of, schedule_stale
+
+    sources = []
+    for i in df.index:
+        row = df.loc[i]
+        entry = cache.get(item_key(row))
+        if not entry or entry.get("dxdy") is None:
+            sources.append(SRC_NO_DETAIL)
+            continue
+        upcoming = next_sale(entry["dxdy"])
+        if not upcoming:
+            sources.append(SRC_NO_UPCOMING)
+            continue
+        if entry.get("fetched") != today and schedule_stale(entry, sale_of(row), int(row["유찰횟수"])):
+            sources.append(SRC_STALE)
+            continue
+        df.at[i, "최저매각가"] = int(upcoming["price"])
+        df.at[i, "매각기일"] = upcoming["ymd"]
+        df.at[i, "입찰시작"] = df.at[i, "입찰마감"] = upcoming["ymd"] + (upcoming.get("hm") or "")
+        sources.append(SRC_SCHEDULE)
+    df["최저가출처"] = sources
+    df["최저가율(%)"] = [round(m / a * 100) if a else None for m, a in zip(df["최저매각가"], df["감정가"])]
+    counts = pd.Series(sources).value_counts()
+    print("  최저매각가 출처: " + " · ".join(f"{k} {v}" for k, v in counts.items()))
     return df
 
 
@@ -596,13 +641,17 @@ def build_dataframe(raw_rows, category):
     if df.empty:
         return df
 
-    # 온비드와 같은 식으로 계산하되, 가정낙찰가는 max(최저매각가 × 1.05, 감정가 × 70%) 로 잡는다.
-    add_rent_columns(df, "감정가", category, min_price_col="최저매각가")
+    # 최저매각가는 상세의 기일내역으로 바꾼 뒤(fill_details → apply_schedule) 수익 컬럼을 계산한다.
+    # 상세를 못 채우면 목록 값 그대로이고 '최저가출처' 에 그렇게 남는다.
+    df["최저가출처"] = SRC_NO_DETAIL
     try:
-        return fill_details(df)
+        df = fill_details(df)
     except Exception as exc:   # 상세는 부가 정보라 실패해도 물건 수집 결과는 저장한다
         print(f"  ! 물건 상세 채우기 실패, 건너뜁니다 ({type(exc).__name__}: {str(exc)[:120]})")
-        return df
+
+    # 온비드와 같은 식으로 계산하되, 가정낙찰가는 max(최저매각가 × 1.05, 감정가 × 70%) 로 잡는다.
+    add_rent_columns(df, "감정가", category, min_price_col="최저매각가")
+    return df
 
 
 # ---------------------------------------------------------------------------
