@@ -952,7 +952,8 @@ table { width: 100%; border-collapse: collapse; }
 th, td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; vertical-align: top; }
 /* 헤더는 두 줄로 접히게 둔다. 긴 제목("1층환산 평당")이 칸 폭을 억지로 늘리는 걸 막는다 */
 th { position: sticky; top: 0; background: var(--panel); font-size: 12px; color: var(--muted);
-  cursor: pointer; user-select: none; white-space: normal; }
+  cursor: pointer; user-select: none; white-space: normal;
+  box-shadow: 0 1px 0 var(--line), 0 3px 4px -2px rgba(0,0,0,.12); }
 th:hover { color: var(--text); }
 th[aria-sort="ascending"]::after { content: " ▲"; }
 th[aria-sort="descending"]::after { content: " ▼"; }
@@ -991,6 +992,10 @@ tr.holdhead td { background: var(--bg); color: var(--warn); font-weight: 700; pa
 tr.held td { color: var(--muted); }
 .holdwhy { display: block; color: var(--warn); font-size: 12px; font-weight: 600; }
 .k { display: none; }
+
+/* 넓은 화면에서는 가로 스크롤이 필요 없다. overflow 를 풀어야 th 의 sticky 가 살아난다
+   (overflow-x:auto 면 overflow-y 도 auto 가 되어 .wrap 이 스크롤 컨테이너가 되고, 머리글이 .wrap 기준으로 붙는다) */
+@media (min-width: 1500px) { .wrap { overflow: visible; } }
 
 /* 좁은 노트북(1500px 이하): 썸네일과 물건칸을 줄여 14칸이 최대한 들어가게 한다 */
 @media (min-width: 761px) and (max-width: 1500px) {
