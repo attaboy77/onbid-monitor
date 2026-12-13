@@ -25,7 +25,8 @@ site/index.html 한 장으로 만든다. 데이터는 HTML 안에 JSON으로 박
     - 물건명 옆 '🗺 지도': 카카오맵 주소 검색 (onbid_telegram.map_link, 주소를 못 뽑으면 생략)
     - 물건명 옆 '원본↗': 공매는 온비드 물건 상세, 경매는 법원경매 경매사건검색 화면
       (법원경매는 물건별 고정 주소가 없다. onbid_telegram.COURT_CASE_SEARCH_URL 참고.
-       대신 사건번호 옆 '번호 복사' 버튼으로 검색창에 넣을 일련번호를 복사한다)
+       대신 목록의 사건번호 옆 '번호 복사' 버튼으로 '고양지원 2025타경63930-1' 같은 전체 사건번호를 복사한다.
+       상세의 '법원경매 원본' 칸 복사 버튼은 경매사건검색 입력칸에 넣을 일련번호만 복사한다)
 
 실행
 ----
@@ -1114,7 +1115,7 @@ function cell(c, it) {
         `<span class="full">${esc(it.full)}</span>` +
         (it.hold ? `<span class="holdwhy">계산 보류: ${esc(it.hold)}</span>` : "") +
         (it.case ? `<span class="case">${esc(it.case)} ` +
-          `<button type="button" class="copy" data-copy="${esc(it.caseNo)}">번호 복사</button></span>` : "") + `</div></div></td>`;
+          `<button type="button" class="copy" data-copy="${esc(it.case)}">번호 복사</button></span>` : "") + `</div></div></td>`;
     }
     case "floorN": return `<td class="n">${k}${esc(it.floor)}</td>`;
     case "py": return `<td class="n">${k}${it.py == null ? "-" : it.py.toFixed(1) + "평"}</td>`;
@@ -1204,7 +1205,7 @@ $("hideTenant").addEventListener("change", (e) => { state.hideTenant = e.target.
 $("hideRights").addEventListener("change", (e) => { state.hideRights = e.target.checked; renderBody(); });
 $("onlyNew").addEventListener("change", (e) => { state.onlyNew = e.target.checked; renderBody(); });
 $("q").addEventListener("input", (e) => { state.q = e.target.value; renderBody(); });
-// 경매사건검색 화면의 사건번호 입력칸에 붙여 넣을 일련번호를 복사한다.
+// 전체 사건번호(법원 사건번호-물건번호)를 복사한다.
 $("body").addEventListener("click", (e) => {
   const b = e.target.closest(".copy");
   if (!b) return;
