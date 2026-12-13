@@ -280,12 +280,21 @@ def fmt_floor(row):
     return f"{int(floor)}층"
 
 
+# 출처 값. CSV 에는 court_collect 가 '법원경매' 로 쓰고, load_section 이 읽으면서 '경매' 로 바꾼다.
+# 둘 중 어느 단계의 행이 와도 같은 판정이 나오도록 비교는 여기서만 한다.
+COURT_SOURCES = ("경매", "법원경매")
+
+
+def is_court(row):
+    return row.get("출처") in COURT_SOURCES
+
+
 def item_link(row):
     """물건명에 걸 주소. 공매는 온비드 물건 상세, 경매는 경매사건검색 화면."""
     link = row.get("온비드링크")
     if isinstance(link, str) and link.startswith("http"):
         return link
-    return COURT_CASE_SEARCH_URL if row.get("출처") == "경매" else ""
+    return COURT_CASE_SEARCH_URL if is_court(row) else ""
 
 
 def map_address(row):

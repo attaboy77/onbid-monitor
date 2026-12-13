@@ -63,6 +63,7 @@ from onbid_telegram import (
     fmt_floor,
     fmt_man,
     fmt_price,
+    is_court,
     is_missing,
     item_link,
     latest_stamp,
@@ -107,7 +108,7 @@ def fmt_date(v):
 
 def to_record(row):
     source = row["출처"]
-    court = source == "경매"
+    court = is_court(row)
     case, case_no = "", ""
     if court:
         court_nm, head, case_no, ser = court_case(row)
@@ -193,7 +194,7 @@ def page_id(row, used):
     경매 물건관리번호('서울중앙지방법원 2025타경103509-1')는 한글이 섞여 해시를 쓴다.
     """
     key = f"{row['출처']}|{row.get('물건관리번호') or row.get('물건명')}"
-    base = ("court-" if row["출처"] == "경매" else "onbid-") + hashlib.sha1(key.encode()).hexdigest()[:12]
+    base = ("court-" if is_court(row) else "onbid-") + hashlib.sha1(key.encode()).hexdigest()[:12]
     pid, n = base, 2
     while pid in used:      # 같은 날 같은 번호가 두 번 나오는 경우 (회차 중복 등)
         pid, n = f"{base}-{n}", n + 1
@@ -206,7 +207,7 @@ _PHOTO_CACHE = {"codes": None, "sets": {}}
 
 def photo_source(row):
     """물건의 사진 캐시 디렉터리 (photos.py). 경매는 사건 단위라 같은 사건의 물건들이 같은 디렉터리를 쓴다."""
-    if row["출처"] == "경매":
+    if is_court(row):
         if _PHOTO_CACHE["codes"] is None:
             _PHOTO_CACHE["codes"] = photos.cached_court_codes()
         code = _PHOTO_CACHE["codes"].get(text(row.get("법원")))
@@ -598,7 +599,7 @@ def aee_section(row):
 
 def detail_rows(row, stamp=""):
     """상세 페이지 본문: [(제목, [(항목, 값 HTML)] 또는 본문 HTML)]."""
-    court = row["출처"] == "경매"
+    court = is_court(row)
     h = escape
     spec, occupants = court_spec(row) if court else (None, None)
 
@@ -797,11 +798,13 @@ def eum_pnu(row):
     pnu = "".join(c for c in text(row.get("PNU")) if c.isdigit())
     if len(pnu) != 19:
         return ""
-    if row["출처"] != "경매":
+    if row.get("출처") == "공매":
         kind = ONBID_TO_EUM_LAND_TYPE.get(pnu[10])
         if kind is None:
             return ""
         pnu = pnu[:10] + kind + pnu[11:]
+    elif not is_court(row):
+        return ""              # 출처를 모르면 필지구분을 어느 쪽으로 읽을지 모른다. 틀린 필지로 보내지 않는다
     by_code, by_name = bjd_codes()
     if by_code and pnu[:10] not in by_code:
         name = " ".join(text(row.get(c)) for c in ("시도", "시군구", "읍면동") if text(row.get(c)))
@@ -814,7 +817,7 @@ def eum_pnu(row):
 
 def detail_links(row):
     """우측 외부 링크: [(이름, 주소, 설명, 복사할 문자열)]."""
-    court = row["출처"] == "경매"
+    court = is_court(row)
     full = text(row.get("물건명"))
     addr = map_address(row) or full          # 지번·도로명 주소. 못 뽑으면 물건명 전체
     region = " ".join(text(row.get(c)) for c in ("시군구", "읍면동") if text(row.get(c)))
@@ -851,7 +854,7 @@ def detail_links(row):
 
 
 def render_detail(pid, section_title, row, stamp):
-    court = row["출처"] == "경매"
+    court = is_court(row)
     h = escape
     flags = []
     if bool(row.get("_위험임차인")):
@@ -943,7 +946,7 @@ def main():
     (SITE_DIR / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
     counts = ", ".join(f"{s['title']} {len(s['items'])}건" for s in data["sections"])
     with_photo = sum(1 for _, _, r in details if r.get("_사진"))
-    with_aee = sum(1 for _, _, r in details if r["출처"] == "경매" and aee_section(r))
+    with_aee = sum(1 for _, _, r in details if is_court(r) and aee_section(r))
     print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개 "
           f"(사진 있는 물건 {with_photo} · 감정평가현황 있는 물건 {with_aee})")
 
