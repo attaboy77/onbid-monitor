@@ -1074,15 +1074,15 @@ def process(path, client, cache, details, stamp, rank_col, budget):
 
 
 def main():
-    stamp = sys.argv[1] if len(sys.argv) > 1 else latest_stamp()
-    if not stamp:
-        warn("data/ 에 court_*.csv 가 없어 경매 권리분석을 건너뜁니다.")
-        return
+    # 인자가 없으면 오늘(한국 날짜) 파일만 다룬다. 예전에는 가장 최근 파일(latest_stamp)을 골라서,
+    # 경매 수집이 실패한 날(2026-12-13, 사이트 403)에 어제 court CSV 를 오늘 기준으로 다시 덮어썼다.
+    # 예전 날짜를 다시 돌리려면 `python court_rights.py YYYY-MM-DD` 처럼 날짜를 직접 준다.
+    stamp = sys.argv[1] if len(sys.argv) > 1 else kst.today()
 
     paths = [(OUT_DIR / f"court_{slug}_{stamp}.csv", rank_col) for slug, _, rank_col, _ in SECTIONS]
     paths = [(p, c) for p, c in paths if p.exists()]
     if not paths:
-        warn(f"{stamp} 의 court CSV 가 없어 경매 권리분석을 건너뜁니다.")
+        warn(f"{stamp} 의 court CSV 가 없어 경매 권리분석을 건너뜁니다 (다른 날짜 파일은 건드리지 않습니다).")
         return
 
     cache = load_cache()
