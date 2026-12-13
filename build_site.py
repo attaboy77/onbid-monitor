@@ -307,7 +307,8 @@ PYEONG = 3.305785   # ㎡ / 평
 # 외부 사이트 (2026-12 확인)
 #   - 카카오맵: /link/search/검색어 는 카카오 공식 URL 스킴. 이 프로젝트가 텔레그램에서도 쓴다.
 #   - 로드뷰: /link/roadview/위도,경도 는 좌표가 있어야 하는데 좌표를 구하려면 API 키가 필요하다.
-#     그래서 주소 검색 지도로 보내고, 지도에서 로드뷰 버튼을 누르게 한다.
+#     그래서 주소 검색 지도로 보낸다. 지도에 뜨는 주소 말풍선의 로드뷰 아이콘을 누르면 열린다 (2026-12-13 확인).
+#   - 복사할 내용이 있는 링크는 누르는 순간 그 내용을 클립보드에 넣는다. 사이트에서 Ctrl+V 한 번이면 된다.
 #   - 토지이음: 토지이용계획 열람 화면(luLandDet.jsp)에 pnu 를 붙여 보낸다. 화면이 스크립트로 그려져
 #     자동 조회되는지 서버 쪽에서는 확인하지 못했다. 조회가 안 되더라도 같은 화면에 주소 검색창이 있으므로
 #     복사한 주소로 바로 찾을 수 있다.
@@ -776,7 +777,7 @@ def detail_links(row):
     links = [
         ("카카오맵", KAKAO_SEARCH + quote(addr), "주소 검색 결과로 이동", ""),
         ("로드뷰", KAKAO_SEARCH + quote(addr),
-         "좌표 없이는 로드뷰로 바로 열 수 없어 지도 검색으로 갑니다. 지도 오른쪽 위 '로드뷰'를 누르세요.", ""),
+         "주소 검색 지도로 갑니다. 지도의 주소 말풍선에서 가운데 로드뷰 아이콘을 누르면 그 자리 로드뷰가 열립니다.", ""),
         ("네이버부동산", NAVER_LAND_MAIN, "검색 파라미터 미지원 → 메인에서 지역명을 붙여 넣으세요.", region or addr),
     ]
     if len(pnu) == 19:
@@ -1274,6 +1275,7 @@ aside li:first-child { border-top: 0; padding-top: 0; }
 aside a { color: var(--accent); font-weight: 600; text-decoration: none; }
 aside a:hover { text-decoration: underline; }
 aside p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+aside p.autocp { margin: 0 0 8px; }
 .cp { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
 .cp code { flex: 1; min-width: 0; font-size: 12px; padding: 3px 6px; border-radius: 4px; background: var(--bg);
   border: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1328,7 +1330,7 @@ table.dxdy td:nth-child(3) { text-align: right; }
   <div class="meta">__SECTION__ · 수집일 __STAMP__</div>
   <div class="layout">
     <main>__PHOTOS____SECTIONS__</main>
-    <aside class="card"><h2>외부 링크</h2><ul>__LINKS__</ul></aside>
+    <aside class="card"><h2>외부 링크</h2><p class="autocp">복사 칸이 있는 링크는 누르면 그 내용이 자동으로 복사됩니다. 사이트에서 Ctrl+V 하세요.</p><ul>__LINKS__</ul></aside>
   </div>
 </div>
 <div class="lb" id="lb" role="dialog" aria-label="사진 크게 보기"><img alt=""><button type="button" class="x" aria-label="닫기">✕</button><button type="button" class="pv" aria-label="이전">‹</button><button type="button" class="nx" aria-label="다음">›</button><span class="no"></span></div>
@@ -1385,6 +1387,17 @@ document.addEventListener("click", (e) => {
   const folded = box.classList.toggle("folded");
   b.textContent = folded ? `나머지 ${b.dataset.n}개 항목 펼치기` : "접기";
 });
+// 외부 링크를 누르면(가운데 버튼 포함) 같은 칸의 복사 내용을 클립보드에 넣는다. 링크는 그대로 새 탭으로 열린다.
+function autoCopy(e) {
+  const a = e.target.closest("aside li > a");
+  const b = a && a.parentElement.querySelector(".copy");
+  if (!b || !navigator.clipboard) return;
+  navigator.clipboard.writeText(b.dataset.copy).then(() => {
+    b.textContent = "복사됨"; setTimeout(() => { b.textContent = "복사"; }, 1500);
+  }, () => {});
+}
+document.addEventListener("click", autoCopy);
+document.addEventListener("auxclick", (e) => { if (e.button === 1) autoCopy(e); });
 document.addEventListener("click", (e) => {
   const b = e.target.closest(".copy");
   if (!b) return;
