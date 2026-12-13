@@ -306,7 +306,7 @@ def process(src_path):
     slug = m.group(1) if m else "commercial"
 
     print(f"\n원본 CSV: {src_path}")
-    base = pd.read_csv(src_path, encoding="utf-8-sig", dtype={"물건관리번호": str})
+    base = pd.read_csv(src_path, encoding="utf-8-sig", dtype={"물건관리번호": str, "PNU": str})
     print(f"{len(base)}건 로드")
 
     stale = [c for c in DETAIL_COLUMNS if c in base.columns]

@@ -55,7 +55,7 @@ def main():
         print(f"{src_path} 파일을 찾을 수 없습니다.")
         return
 
-    df = pd.read_csv(src_path, encoding="utf-8-sig", dtype={"물건관리번호": str})
+    df = pd.read_csv(src_path, encoding="utf-8-sig", dtype={"물건관리번호": str, "PNU": str})
 
     stamp = src_path.stem.replace("onbid_commercial_detail_", "")
     print(f"## 🏢 온비드 상가 공매 수집 결과 ({stamp})\n")

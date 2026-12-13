@@ -1002,7 +1002,8 @@ def process(path, client, cache, details, stamp, rank_col, budget):
 
     budget: {"pdf": 남은 건수}. TOP 밖 물건이 새 명세서 PDF 를 받을 때마다 줄인다 (두 CSV 가 같이 쓴다).
     """
-    df = pd.read_csv(path, encoding="utf-8-sig", dtype={"물건관리번호": str})
+    # PNU 는 19자리 정수처럼 보이지만 ID 다. 빈 칸이 섞이면 float 로 읽혀 뒤 4자리가 날아간다 (2026-12 상가 116건)
+    df = pd.read_csv(path, encoding="utf-8-sig", dtype={"물건관리번호": str, "PNU": str})
     print(f"\n대상 CSV: {path} ({len(df)}건)")
     if df.empty:
         return None

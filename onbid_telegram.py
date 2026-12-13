@@ -115,7 +115,7 @@ def latest_stamp():
 def read_csv(path):
     if not path.exists():
         return None
-    return pd.read_csv(path, encoding="utf-8-sig", dtype={"물건관리번호": str})
+    return pd.read_csv(path, encoding="utf-8-sig", dtype={"물건관리번호": str, "PNU": str})
 
 
 def load_section(slug, stamp):

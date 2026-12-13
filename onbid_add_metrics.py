@@ -167,7 +167,7 @@ def process(src_path):
     rank_col = "1층환산 평당필요월세" if slug == "commercial" else "평당필요월세"
 
     print(f"\n대상 CSV: {src_path}")
-    df = pd.read_csv(src_path, encoding="utf-8-sig")
+    df = pd.read_csv(src_path, encoding="utf-8-sig", dtype={"물건관리번호": str, "PNU": str})
     print(f"{len(df)}건 로드")
 
     required = ["전유면적", "필요월세", "층별계수", "등기현황", "임대차정보", "가정낙찰가"]

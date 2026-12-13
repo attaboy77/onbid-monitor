@@ -309,9 +309,9 @@ PYEONG = 3.305785   # ㎡ / 평
 #   - 로드뷰: /link/roadview/위도,경도 는 좌표가 있어야 하는데 좌표를 구하려면 API 키가 필요하다.
 #     그래서 주소 검색 지도로 보낸다. 지도에 뜨는 주소 말풍선의 로드뷰 아이콘을 누르면 열린다 (2026-12-13 확인).
 #   - 복사할 내용이 있는 링크는 누르는 순간 그 내용을 클립보드에 넣는다. 사이트에서 Ctrl+V 한 번이면 된다.
-#   - 토지이음: 토지이용계획 열람 화면(luLandDet.jsp)에 pnu 를 붙여 보낸다. 화면이 스크립트로 그려져
-#     자동 조회되는지 서버 쪽에서는 확인하지 못했다. 조회가 안 되더라도 같은 화면에 주소 검색창이 있으므로
-#     복사한 주소로 바로 찾을 수 있다.
+#   - 토지이음: 토지이용계획 열람 화면(luLandDet.jsp)에 pnu 를 붙여 보내면 조회 결과가 바로 뜬다
+#     (2026-12-13 브라우저로 확인). 온비드 PNU 는 필지구분을 바꿔야 한다 (eum_pnu 참고).
+#     PNU 가 없으면 열람 첫 화면으로 보내고, 같은 화면의 주소 검색창에 붙여 넣게 한다.
 #   - 네이버부동산: 검색어를 받는 주소를 확인하지 못해 메인으로 보내고 지역명을 복사하게 한다.
 #   - 건축물대장(정부24)·등기부등본(인터넷등기소): 로그인·주소 검색을 거쳐야 해서 파라미터로 넘길 수 없다.
 #     서비스 화면으로 보내고 주소를 복사하게 한다.
@@ -766,13 +766,59 @@ def detail_rows(row, stamp=""):
             ("임대차", lease), ("수익성 (필요월세)", rent)]
 
 
+# PNU 11번째 자리(필지구분). 토지이음은 1=일반, 2=산 이다. 경매(court_collect.make_pnu)는 이미 그렇게 만든다.
+# 온비드 ltnoPnu 는 건축물대장 API 의 platGbCd 와 같은 0=대지, 1=산 을 쓴다 (2026-12 온비드 1,295건 모두 0).
+# 0 을 그대로 보내면 토지이음이 'Code:4017 토지대장 연계-검색이 안되는 필지' 를 띄운다.
+ONBID_TO_EUM_LAND_TYPE = {"0": "1", "1": "2"}
+
+# 법정동코드 (행정표준코드관리시스템 전체자료 중 현존). 법원경매가 주는 법정동코드(srchHjguRdCd)는 일부 구가
+# 표준과 다르다: 고양 덕양구 41471(표준 41281), 금천구 11540(11545), 강북구 11300(11305), 광진구 11210(11215).
+# 토지이음은 표준 코드만 조회되므로, 앞 10자리가 표준에 없으면 '시도 시군구 읍면동' 이름으로 표준 코드를 찾는다.
+BJD_CODES_PATH = Path(__file__).resolve().parent / "data" / "bjd_codes.tsv"
+_BJD = {}
+
+
+def bjd_codes():
+    """({코드: 이름}, {이름: 코드}). 파일이 없으면 빈 표 (그때는 코드 교정 없이 원래 PNU 를 쓴다)."""
+    if not _BJD:
+        by_code = {}
+        if BJD_CODES_PATH.exists():
+            for line in BJD_CODES_PATH.read_text(encoding="utf-8").splitlines():
+                code, _, name = line.partition("\t")
+                if code.isdigit() and len(code) == 10:
+                    by_code[code] = name
+        _BJD["code"] = by_code
+        _BJD["name"] = {n: c for c, n in by_code.items()}
+    return _BJD["code"], _BJD["name"]
+
+
+def eum_pnu(row):
+    """토지이음 열람 주소에 넣을 19자리 PNU. 만들 수 없으면 ''."""
+    pnu = "".join(c for c in text(row.get("PNU")) if c.isdigit())
+    if len(pnu) != 19:
+        return ""
+    if row["출처"] != "경매":
+        kind = ONBID_TO_EUM_LAND_TYPE.get(pnu[10])
+        if kind is None:
+            return ""
+        pnu = pnu[:10] + kind + pnu[11:]
+    by_code, by_name = bjd_codes()
+    if by_code and pnu[:10] not in by_code:
+        name = " ".join(text(row.get(c)) for c in ("시도", "시군구", "읍면동") if text(row.get(c)))
+        code = by_name.get(name)
+        if not code:
+            return ""          # 표준 코드를 못 찾으면 틀린 필지로 보내지 않고 열람 첫 화면으로 보낸다
+        pnu = code + pnu[10:]
+    return pnu
+
+
 def detail_links(row):
     """우측 외부 링크: [(이름, 주소, 설명, 복사할 문자열)]."""
     court = row["출처"] == "경매"
     full = text(row.get("물건명"))
     addr = map_address(row) or full          # 지번·도로명 주소. 못 뽑으면 물건명 전체
     region = " ".join(text(row.get(c)) for c in ("시군구", "읍면동") if text(row.get(c)))
-    pnu = "".join(c for c in text(row.get("PNU")) if c.isdigit())
+    pnu = eum_pnu(row)
 
     links = [
         ("카카오맵", KAKAO_SEARCH + quote(addr), "주소 검색 결과로 이동", ""),
