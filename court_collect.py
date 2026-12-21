@@ -693,7 +693,8 @@ def build_dataframe(raw_rows, category):
     if df.empty:
         return df
 
-    # 온비드와 같은 식으로 계산하되, 가정낙찰가는 max(최저매각가 × 1.05, 감정가 × 70%) 로 잡는다.
+    # 온비드와 같은 식으로 계산하되, 가정낙찰가는 max(최저매각가 × 1.05, min(감정가 × 70%, 최저매각가 × 1.3)) 로 잡는다
+    # (onbid_collect2.assumed_bid_price. 1.3 상한은 2026-12-12 에 넣었다).
     add_rent_columns(df, "감정가", category, min_price_col="최저매각가")
     return df
 

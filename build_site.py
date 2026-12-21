@@ -46,6 +46,7 @@ from urllib.parse import quote
 import pandas as pd
 
 import bldg_register
+from onbid_collect2 import ASSUMED_WIN_RATE, MIN_PRICE_CAP, MIN_PRICE_MARKUP
 import court_aee
 import kst
 import name_guard
@@ -307,6 +308,11 @@ def build_data(stamp):
 # ---------------------------------------------------------------------------
 
 PYEONG = 3.305785   # ㎡ / 평
+
+# 경매 가정낙찰가 설명. onbid_collect2.assumed_bid_price 의 상수에서 만든다 (공식을 바꾸면 같이 바뀐다).
+# 2026-12-12 상한 추가 전 문구 '최저가×1.05 와 감정가×70% 중 큰 값' 이 남아 있던 것을 고쳤다.
+BID_FORMULA = (f"최저가×{MIN_PRICE_MARKUP:g} 와 감정가×{ASSUMED_WIN_RATE:.0%} 중 큰 값. "
+               f"단 감정가×{ASSUMED_WIN_RATE:.0%} 는 최저가×{MIN_PRICE_CAP:g} 을 넘지 않게")
 
 # 외부 사이트 (2026-12 확인)
 #   - 카카오맵: /link/search/검색어 는 카카오 공식 URL 스킴. 이 프로젝트가 텔레그램에서도 쓴다.
@@ -593,6 +599,27 @@ def bldg_rows(t, stamp):
     return rows
 
 
+def bldg_area_rows(row, found):
+    """이 호실의 전유·공용면적과 목록 평수 대조. 호실을 확정하지 못했으면 []. 경고·순위에는 쓰지 않는다."""
+    area = found.get("area")
+    if found.get("unit") is None or not area:
+        return []
+    own, shared = area
+    if not own:
+        return [("전유면적", '<span class="hint-in">전유공용면적 조회에 이 호실의 전유 면적이 없습니다.</span>')]
+    rows = [("전유면적", fmt_area(own))]
+    if shared:
+        rows.append(("공용면적", fmt_area(shared) + f' <span class="hint-in">(공급 {own + shared:,.2f}㎡)</span>'))
+    check = bldg_register.area_check(row, found)
+    if check:
+        csv, reg, diff = check
+        note = (f"목록과 {diff:.0%} 다름 — 평당 값은 목록 평수로 계산돼 있습니다"
+                if diff >= bldg_register.AREA_DIFF else "목록과 같음" if diff < 0.01 else f"차이 {diff:.0%}")
+        rows.append(("목록 평수 대조", f"목록 {csv:,.1f}평 · 대장 {reg:,.1f}평 "
+                                     f'<span class="hint-in">({escape(note)})</span>'))
+    return rows
+
+
 def bldg_section(row, stamp):
     """건축물대장: 표제부(+ 전유부로 확정한 호실). 캐시에 없으면 None (칸을 띄우지 않는다)."""
     found = bldg_register.lookup(CACHES["bldg"], row)
@@ -611,6 +638,9 @@ def bldg_section(row, stamp):
         out.append(f'<p class="hint">전유부에서 이 호실을 찾았습니다: <strong>{h(where)}</strong> ({h(floor)})</p>')
     else:
         out.append(f'<p class="hint">{h(BLDG_REASON_NOTES.get(found["reason"], ""))}</p>')
+    unit_rows = bldg_area_rows(row, found)
+    if unit_rows:
+        out.append("<dl>" + "".join(f"<dt>{h(k)}</dt><dd>{v}</dd>" for k, v in unit_rows) + "</dl>")
     if title is not None:
         out.append("<dl>" + "".join(f"<dt>{h(k)}</dt><dd>{v}</dd>" for k, v in bldg_rows(title, stamp)) + "</dl>")
     else:
@@ -624,8 +654,9 @@ def bldg_section(row, stamp):
         out.append(table_html(["동", "주용도", "층수", "연면적", "사용승인일"], body, "bldg"))
         if len(main) > BLDG_LIST_MAX:
             out.append(f'<p class="hint">외 {len(main) - BLDG_LIST_MAX}동</p>')
-    out.append(f'<p class="hint">건축HUB 건축물대장 표제부·전유부 · {h(entry["fetched"])} 조회. '
-               '전유면적·위반건축물 여부는 정부24 건축물대장에서 확인하세요.</p>')
+    parts = "표제부·전유부·전유공용면적" if found.get("area") else "표제부·전유부"
+    out.append(f'<p class="hint">건축HUB 건축물대장 {parts} · {h(entry["fetched"])} 조회. '
+               '위반건축물 여부는 이 자료에 없어 정부24 건축물대장에서 확인하세요.</p>')
     return "".join(out)
 
 
@@ -838,7 +869,7 @@ def detail_rows(row, stamp=""):
             rent.append(("감정가대비", f'<span class="{cls}">{r:.2f}배{note}</span>'))
     if court:
         rent.append(("계산 기준가", h(fmt_won(row.get("가정낙찰가"))) +
-                     ' <span class="hint-in">(최저가×1.05 와 감정가×70% 중 큰 값)</span>'))
+                     f' <span class="hint-in">({BID_FORMULA})</span>'))
     else:
         if not is_missing(row.get("실제수익률(%)")):
             rent.append(("실제수익률", f"{float(row.get('실제수익률(%)')):.2f}%"))

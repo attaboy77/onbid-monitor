@@ -212,3 +212,61 @@ def test_section_many_buildings_lists_them():
 
 def test_section_absent_when_not_cached():
     assert build_site.bldg_section({**ROW, "물건명": "x 1층101호"}, "2026-12-21") is None
+
+
+# --- 전유공용면적 ---------------------------------------------------------------------
+
+def area_item(dong, ho, kind, area):
+    return {"dongNm": dong, "hoNm": ho, "exposPubuseGbCdNm": kind, "area": area}
+
+
+def test_unit_area_only_exact_dong_and_ho():
+    # 동명칭 없이 hoNm=102 로 부르면 '205동 102' 도 온다 (2026-12-21 실제 응답)
+    items = [area_item("213동", "102", "전유", 33.0434), area_item("213동", "102", "공용", 3.3914),
+             area_item("205동", "102", "전유", 70.9637), area_item("213동", "1102", "전유", 50)]
+    assert br.unit_area(items, "213동", "102") == [33.04, 3.39]
+    assert br.unit_area([area_item(" ", "301", "전유", 36.08)], "", "301") == [36.08, 0.0]
+    assert br.unit_area(items, "999동", "102") == [None, 0.0]
+
+
+def test_validate_areas():
+    e = entry([["", "301", "지상", 3]], [br.title_entry(TITLE_ITEM)])
+    assert br.validate({KEY: {**e, "areas": {"": {"301": [36.08, 6.99]}}}}) == []
+    assert br.validate({KEY: {**e, "areas": {"": {"301": ["36", 1]}}}})
+    assert br.validate({KEY: {**e, "areas": [1]}})
+
+
+def test_area_check_and_section():
+    e = {**entry([["", "303", "지상", 3]], [title("")]), "areas": {"": {"303": [33.06, 10.0]}}}
+    build_site.CACHES["bldg"] = {KEY: e}
+    try:
+        name = "서울특별시 강북구 수유동 733 하이시티 3층 303호"
+        same = {**ROW, "물건명": name, "전유평수": 10.0}
+        found = br.lookup(build_site.CACHES["bldg"], same)
+        csv, reg, diff = br.area_check(same, found)
+        assert (csv, reg) == (10.0, 10.0) and diff < 0.01
+        html = build_site.bldg_section(same, "2026-12-21")
+        assert "33.06㎡" in html and "목록과 같음" in html and "전유공용면적" in html
+        far = {**same, "전유평수": 13.0}
+        html = build_site.bldg_section(far, "2026-12-21")
+        assert "목록과 30% 다름" in html
+    finally:
+        build_site.CACHES["bldg"] = {}
+
+
+def test_no_area_row_without_confirmed_unit():
+    e = {**entry([["", "301", "지상", 3]], [title("")]), "areas": {"": {"301": [33.06, 0]}}}
+    build_site.CACHES["bldg"] = {KEY: e}
+    try:
+        html = build_site.bldg_section({**ROW, "물건명": "서울특별시 강북구 수유동 733 하이시티 3층 303호",
+                                        "전유평수": 10.0}, "2026-12-21")
+        assert "전유면적" not in html and "목록 평수 대조" not in html
+    finally:
+        build_site.CACHES["bldg"] = {}
+
+
+def test_bid_formula_text_matches_code():
+    # 2026-12-12 상한(최저가×1.3) 추가 뒤에도 옛 설명이 남아 있었다
+    from onbid_collect2 import MIN_PRICE_CAP, assumed_bid_price
+    assert f"최저가×{MIN_PRICE_CAP:g}" in build_site.BID_FORMULA
+    assert assumed_bid_price(100, 10) == 10 * MIN_PRICE_CAP          # 상한이 실제로 걸린다

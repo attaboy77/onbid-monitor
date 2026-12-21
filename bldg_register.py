@@ -11,7 +11,10 @@ API
 ---
     https://apis.data.go.kr/1613000/BldRgstHubService/ (공공데이터포털 15134735, 키는 ONBID_KEY 를 같이 쓴다)
       getBrTitleInfo  표제부: 동마다 구조·용도·층수·면적·승강기·주차·사용승인일
-      getBrExposInfo  전유부: 호마다 동명칭·호명칭·층 (면적은 없다. 면적은 전유공용면적 조회에 따로 있다)
+      getBrExposInfo  전유부: 호마다 동명칭·호명칭·층 (면적은 없다)
+      getBrExposPubuseAreaInfo  전유공용면적: 호마다 전유·공용 면적 줄들. dongNm·hoNm 으로 거를 수 있어
+                      호실을 확정한 물건만 한 번씩 부른다. 거른 결과에도 다른 동의 같은 호가 섞여 오므로
+                      (동명칭 없이 '102' 로 부르면 '205동 102' 가 온다) 동·호가 정확히 같은 줄만 더한다.
     활용가이드(OpenAPI활용가이드_건축HUB_건축물대장_1.0, 2024-10) 기준으로 만들었다.
       - 관리건축물대장PK 체계가 바뀌었다 (옛 '시군구코드-일련번호' → 최대 22자리 일련번호).
         PK 는 문자열로 둔다. 숫자로 두면 브라우저(JS)에서 16자리 넘는 자리가 틀어진다.
@@ -28,6 +31,13 @@ API
 -------
     하루 한도 10,000건. 한 번 실행에 지번 LOTS_PER_RUN 개, 요청 CALLS_PER_RUN 번까지만 받는다
     (경매 상세처럼 매각기일이 가까운 물건부터 조금씩). 전유부는 표제부가 '집합' 인 지번만 부른다.
+
+전유면적은 왜 받나
+------------------
+    필요월세·평당필요월세·1층환산이 모두 평수로 나누는데, 그 평수의 출처가 목록 하나뿐이다
+    (양지직매상가가 1,042평으로 잡혀 가짜 1위가 된 적이 있다 → 면적확인 게이트).
+    대장 전유면적은 그 평수를 대조할 독립된 출처다. 지금은 상세 페이지에 대조 결과를 보여 주기만 하고
+    경고·순위에는 쓰지 않는다 (area_check). 몇 건이 어긋나는지 보고 정한다.
 
 갱신 주기: REFRESH_DAYS(90일)
 ----------------------------
@@ -76,12 +86,14 @@ REFRESH_DAYS = 90
 EMPTY_REFRESH_DAYS = 30
 KEEP_DAYS = 60
 LOTS_PER_RUN = 30
-CALLS_PER_RUN = 300
+CALLS_PER_RUN = 400
+AREAS_PER_RUN = 80          # 전유공용면적: 호실 확정 물건 한 건에 한 번
 PAGE_ROWS = 100             # API 최대
 MAX_PAGES = 40              # 한 지번 전유부 4,000호까지. 넘으면 그 지번 전유부는 받지 않는다
 TIMEOUT = 20
 MAX_RETRIES = 2
 
+PYEONG = 3.3058            # onbid_add_metrics.PY_SQMS 와 같은 값 (평수 계산에 쓴 값)
 LOT_KEY_RE = re.compile(r"\d{5}-\d{5}-[012]-\d{4}-\d{4}")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
@@ -117,6 +129,8 @@ TITLE_FIELDS = {
 }
 PARKING_KEYS = ("indrMechUtcnt", "oudrMechUtcnt", "indrAutoUtcnt", "oudrAutoUtcnt")
 TITLE_KEYS = set(TITLE_FIELDS) | {"주차"}
+ENTRY_KEYS = {"fetched", "used", "titles", "units"}
+AREA_DIFF = 0.20            # 목록 평수와 대장 전유면적이 이만큼 넘게 다르면 상세에 '다름' 으로 적는다
 TEXT_KEYS = {k for k, (_, t) in TITLE_FIELDS.items() if t == "str"}
 
 
@@ -149,13 +163,14 @@ class Client:
         self.calls = 0
         self.budget = budget
 
-    def page(self, op, lot, page):
+    def page(self, op, lot, page, extra=None):
         """(items, totalCount). 실패면 ApiError (메시지에 키를 남기지 않는다)."""
         if self.calls >= self.budget:
             raise ApiError("이번 실행 요청 한도")
         sigungu, bjdong, plat, bun, ji = lot
         params = {"serviceKey": self.key, "_type": "json", "numOfRows": str(PAGE_ROWS), "pageNo": str(page),
-                  "sigunguCd": sigungu, "bjdongCd": bjdong, "platGbCd": plat, "bun": bun, "ji": ji}
+                  "sigunguCd": sigungu, "bjdongCd": bjdong, "platGbCd": plat, "bun": bun, "ji": ji,
+                  **(extra or {})}
         for attempt in range(MAX_RETRIES + 1):
             self.calls += 1
             try:
@@ -179,13 +194,13 @@ class Client:
         time.sleep(0.2)
         return items, int(body.get("totalCount") or 0)
 
-    def all_pages(self, op, lot):
-        items, total = self.page(op, lot, 1)
+    def all_pages(self, op, lot, extra=None):
+        items, total = self.page(op, lot, 1, extra)
         pages = -(-total // PAGE_ROWS)
         if pages > MAX_PAGES:
             raise ApiError(f"{op}: {total}건 (한 지번 상한 넘음)")
         for p in range(2, pages + 1):
-            more, _ = self.page(op, lot, p)
+            more, _ = self.page(op, lot, p, extra)
             items += more
         return items
 
@@ -244,6 +259,27 @@ def week_start(today):
     return (d - timedelta(days=d.weekday())).isoformat()
 
 
+def unit_area(items, dong, ho):
+    """전유공용면적 응답 → [전유㎡, 공용㎡]. 동·호가 정확히 같은 줄만 더한다. 전유 줄이 없으면 전유는 None."""
+    own = shared = 0.0
+    n_own = 0
+    for it in items:
+        if _clean(it.get("dongNm")) != dong or _clean(it.get("hoNm")) != ho:
+            continue
+        area = _convert(it.get("area"), "num") or 0
+        if _clean(it.get("exposPubuseGbCdNm")) == "전유":
+            own += area
+            n_own += 1
+        else:
+            shared += area
+    return [round(own, 2) if n_own else None, round(shared, 2)]
+
+
+def fetch_area(client, lot, dong, ho):
+    extra = {"hoNm": ho, **({"dongNm": dong} if dong else {})}
+    return unit_area(client.all_pages("getBrExposPubuseAreaInfo", lot, extra), dong, ho)
+
+
 def lot_key(lot):
     return "-".join(lot)
 
@@ -276,7 +312,7 @@ def validate(cache):
         where = f"항목 {n}"
         if not LOT_KEY_RE.fullmatch(str(key)):
             problems.append(f"{where}: 키 형식이 다름")
-        if not isinstance(entry, dict) or set(entry) != {"fetched", "used", "titles", "units"}:
+        if not isinstance(entry, dict) or not ENTRY_KEYS <= set(entry) <= ENTRY_KEYS | {"areas"}:
             problems.append(f"{where}: 허용되지 않은 키")
             continue
         for k in ("fetched", "used"):
@@ -297,6 +333,20 @@ def validate(cache):
                         problems.append(f"{at}: {k} 에 이름 의심 문자열")
                 elif v is not None and not isinstance(v, (int, float)):
                     problems.append(f"{at}: {k} 가 숫자가 아님")
+        areas = entry.get("areas", {})
+        if not isinstance(areas, dict):
+            problems.append(f"{where}: 면적이 객체가 아님")
+        else:
+            for dong, hos in areas.items():
+                if not isinstance(hos, dict):
+                    problems.append(f"{where} 면적: 형식이 다름")
+                    continue
+                for ho, v in hos.items():
+                    if any(find_names_output(x) for x in (dong, ho)):
+                        problems.append(f"{where} 면적: 이름 의심 문자열")
+                    if not (isinstance(v, list) and len(v) == 2
+                            and all(x is None or isinstance(x, (int, float)) for x in v)):
+                        problems.append(f"{where} 면적: 형식이 다름")
         if not isinstance(entry["units"], dict):
             problems.append(f"{where}: 전유부가 객체가 아님")
             continue
@@ -474,7 +524,33 @@ def lookup(cache, row):
     unit, reason = match_unit(entry, row)
     title = pick_title(entry, row, unit)
     main = [t for t in entry.get("titles") or [] if t.get("주부속") != "부속건축물"]
-    return {"entry": entry, "unit": unit, "reason": reason, "title": title, "main": main}
+    area = None
+    if unit is not None:
+        area = ((entry.get("areas") or {}).get(unit[0]) or {}).get(unit[1])
+    return {"entry": entry, "unit": unit, "reason": reason, "title": title, "main": main, "area": area}
+
+
+def csv_pyeong(row):
+    """평당 값을 나누는 데 쓴 평수 (onbid_telegram.load_section 의 '전유평수': 경매는 목록 평수)."""
+    for col in ("전유평수", "평수"):
+        try:
+            v = float(row.get(col))
+        except (TypeError, ValueError):
+            continue
+        if v == v and v > 0:
+            return v
+    return None
+
+
+def area_check(row, found):
+    """(목록 평수, 대장 전유평수, 차이 비율) — 대장 기준 |목록 - 대장| / 대장. 비교할 수 없으면 None."""
+    if not found or not found.get("area") or not found["area"][0]:
+        return None
+    csv = csv_pyeong(row)
+    if csv is None:
+        return None
+    reg = found["area"][0] / PYEONG
+    return csv, round(reg, 1), abs(csv - reg) / reg
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +615,27 @@ def main():
             print(f"    ! {k}: {exc}")
             if "요청 한도" in str(exc):
                 break
+
+    # 전유공용면적: 호실을 확정한 물건만, 아직 면적이 없는 호 (지번을 다시 받으면 areas 도 새로 받는다)
+    area_need = []
+    for r in sorted(rows, key=sale_date):
+        found = lookup(cache, r)
+        if found and found["unit"] is not None and found["area"] is None:
+            k = lot_key(bldg_lot(r))
+            if (k, found["unit"][0], found["unit"][1]) not in [(a, b, c) for a, b, c, _ in area_need]:
+                area_need.append((k, found["unit"][0], found["unit"][1], bldg_lot(r)))
+    area_got = 0
+    for k, dong, ho, lot in area_need[:AREAS_PER_RUN]:
+        try:
+            v = fetch_area(client, lot, dong, ho)
+        except ApiError as exc:
+            print(f"    ! {k} 면적: {exc}")
+            if "요청 한도" in str(exc):
+                break
+            continue
+        cache[k].setdefault("areas", {}).setdefault(dong, {})[ho] = v
+        area_got += 1
+    print(f"  전유공용면적: 받을 호 {len(area_need)}개 중 {area_got}개 받음")
 
     cutoff = date.fromisoformat(today)
     for k in [k for k, e in cache.items() if (cutoff - date.fromisoformat(e["used"])).days > KEEP_DAYS]:
