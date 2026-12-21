@@ -45,9 +45,12 @@ from urllib.parse import quote
 
 import pandas as pd
 
+import bldg_register
 import court_aee
+import kst
 import name_guard
 import photos
+from pnu import bjd_codes, eum_pnu  # noqa: F401  (tests 가 build_site.eum_pnu 로 부른다)
 from court_collect import building_rows
 from court_rights import (
     CACHE_PATH as RIGHTS_CACHE_PATH, DETAIL_CACHE_PATH, DXDY_KIND_NAMES, DXDY_RESULT_NAMES, DXDY_SALE, DXDY_SOLD,
@@ -390,7 +393,7 @@ def load_json(path):
 
 
 # 경매 물건 상세용 캐시 (court_rights). main 에서 한 번 읽는다.
-CACHES = {"rights": {}, "detail": {}, "aee": {}}
+CACHES = {"rights": {}, "detail": {}, "aee": {}, "bldg": {}}
 
 
 def court_spec(row):
@@ -530,6 +533,99 @@ def building_section(raw):
                 body.append(["<strong>합계</strong>", f"<strong>{total:,.2f}㎡</strong>",
                              f"<strong>{total / PYEONG:,.1f}평</strong>", ""])
             out.append(table_html(["층·구분", "면적", "평", "비고"], body, "bldg"))
+    return "".join(out)
+
+
+# 건축물대장 (bldg_register 의 data/bldg_register_cache.json). 호실을 확정하지 못하면 건물 전체만 보여 준다.
+BLDG_REASON_NOTES = {
+    "호 없음": "물건명에 호실이 없어 건물 전체(표제부)를 보여 줍니다.",
+    "여러 호": "여러 호실을 묶은 물건이라 호실은 맞추지 않고 건물 전체(표제부)를 보여 줍니다.",
+    "전유부 없음": "구분소유가 아닌 건물(일반건축물)이라 전유부가 없습니다. 건물 전체(표제부)입니다.",
+    "못 찾음": "전유부에서 이 호실을 확정하지 못해 건물 전체(표제부)만 보여 줍니다.",
+    "여럿": "전유부에서 이 호실을 확정하지 못해 건물 전체(표제부)만 보여 줍니다.",
+}
+BLDG_LIST_MAX = 10
+
+
+def fmt_area(v):
+    return f"{v:,.2f}㎡ ({v / PYEONG:,.1f}평)"
+
+
+def bldg_rows(t, stamp):
+    """표제부 하나 → [(항목, html)]. 값이 없거나 0 인 칸은 뺀다 (승강기·주차는 0 도 보여 준다)."""
+    h = escape
+    rows = []
+    name = " ".join(x for x in (mask_out(t.get("건물명")), mask_out(t.get("동"))) if x)
+    if name:
+        rows.append(("건물", h(name)))
+    if t.get("사용승인일"):
+        years = int(stamp[:4]) - int(t["사용승인일"][:4])
+        rows.append(("사용승인일", f'{h(t["사용승인일"])} <span class="hint-in">({years}년차)</span>'))
+    struct = t.get("구조") or t.get("구조상세")
+    if struct:
+        extra = t.get("구조상세") if t.get("구조상세") and t.get("구조상세") != struct else ""
+        rows.append(("주구조", h(struct) + (f' <span class="hint-in">({h(mask_out(extra))})</span>' if extra else "")))
+    if t.get("주용도"):
+        extra = t.get("용도상세") if t.get("용도상세") and t.get("용도상세") != t.get("주용도") else ""
+        rows.append(("주용도", h(t["주용도"]) + (f' <span class="hint-in">({h(mask_out(extra))})</span>' if extra else "")))
+    floors = [f"지상 {t['지상']}층" if t.get("지상") else "", f"지하 {t['지하']}층" if t.get("지하") else ""]
+    if any(floors):
+        rows.append(("층수", " · ".join(f for f in floors if f)))
+    if t.get("연면적"):
+        rows.append(("연면적", fmt_area(t["연면적"])))
+    if t.get("대지면적"):
+        rows.append(("대지면적", fmt_area(t["대지면적"])))
+    ratio = [f"건폐율 {t['건폐율']:g}%" if t.get("건폐율") else "", f"용적률 {t['용적률']:g}%" if t.get("용적률") else ""]
+    if any(ratio):
+        rows.append(("건폐율·용적률", " · ".join(r for r in ratio if r)))
+    units = [f"{t[k]:,}{u}" for k, u in (("세대", "세대"), ("가구", "가구"), ("호", "호")) if t.get(k)]
+    if units:
+        rows.append(("세대·호수", " · ".join(units)))
+    if t.get("승용승강기") is not None or t.get("비상승강기") is not None:
+        ride, emg = t.get("승용승강기") or 0, t.get("비상승강기") or 0
+        rows.append(("승강기", "없음" if not ride and not emg else
+                     " · ".join(x for x in (f"승용 {ride}대" if ride else "", f"비상용 {emg}대" if emg else "") if x)))
+    if t.get("주차") is not None:
+        rows.append(("주차대수", f"{t['주차']:,}대" + ("" if t["주차"] else
+                     ' <span class="hint-in">(이 동 표제부 기준. 단지 주차장은 따로 잡혀 있을 수 있음)</span>')))
+    if t.get("내진설계"):
+        rows.append(("내진설계", h(t["내진설계"])))
+    return rows
+
+
+def bldg_section(row, stamp):
+    """건축물대장: 표제부(+ 전유부로 확정한 호실). 캐시에 없으면 None (칸을 띄우지 않는다)."""
+    found = bldg_register.lookup(CACHES["bldg"], row)
+    if found is None:
+        return None
+    h = escape
+    entry, unit, title = found["entry"], found["unit"], found["title"]
+    if not entry.get("titles"):
+        return f'<p class="hint">건축물대장에서 이 지번의 건물을 찾지 못했습니다 ({h(entry["fetched"])} 조회).</p>'
+    out = []
+    if unit is not None:
+        ho = mask_out(unit[1])
+        ho = ho if not ho or ho.endswith("호") else ho + "호"
+        where = " ".join(x for x in (mask_out(unit[0]), ho) if x)
+        floor = f"{unit[2]} {unit[3]}층" if unit[3] is not None else unit[2]
+        out.append(f'<p class="hint">전유부에서 이 호실을 찾았습니다: <strong>{h(where)}</strong> ({h(floor)})</p>')
+    else:
+        out.append(f'<p class="hint">{h(BLDG_REASON_NOTES.get(found["reason"], ""))}</p>')
+    if title is not None:
+        out.append("<dl>" + "".join(f"<dt>{h(k)}</dt><dd>{v}</dd>" for k, v in bldg_rows(title, stamp)) + "</dl>")
+    else:
+        main = found["main"]
+        out.append(f'<p class="hint">이 지번에 주건축물이 {len(main)}동 있어 어느 동인지 정하지 못했습니다.</p>')
+        body = [[h(mask_out(t.get("동")) or mask_out(t.get("건물명")) or "-"), h(t.get("주용도") or "-"),
+                 h(" / ".join(x for x in (f"지상 {t['지상']}" if t.get("지상") else "",
+                                         f"지하 {t['지하']}" if t.get("지하") else "") if x) or "-"),
+                 h(f"{t['연면적']:,.2f}㎡" if t.get("연면적") else "-"), h(t.get("사용승인일") or "-")]
+                for t in main[:BLDG_LIST_MAX]]
+        out.append(table_html(["동", "주용도", "층수", "연면적", "사용승인일"], body, "bldg"))
+        if len(main) > BLDG_LIST_MAX:
+            out.append(f'<p class="hint">외 {len(main) - BLDG_LIST_MAX}동</p>')
+    out.append(f'<p class="hint">건축HUB 건축물대장 표제부·전유부 · {h(entry["fetched"])} 조회. '
+               '전유면적·위반건축물 여부는 정부24 건축물대장에서 확인하세요.</p>')
     return "".join(out)
 
 
@@ -749,6 +845,7 @@ def detail_rows(row, stamp=""):
         if text(row.get("판정")):
             rent.append(("판정", h(text(row.get("판정")))))
 
+    bldg = bldg_section(row, stamp or kst.today())
     if court:
         sections = [("기본 정보", basic), ("가격·일정", price)]
         schedule = schedule_section(row, stamp)
@@ -761,58 +858,17 @@ def detail_rows(row, stamp=""):
         aee = aee_section(row)
         if aee:
             sections.append(("감정평가현황", aee))
+        if bldg:
+            sections.append(("건축물대장", bldg))
         sections.append(("수익성 (필요월세)", rent))
         return sections
-    return [("기본 정보", basic), ("가격·일정", price), ("권리관계", rights),
-            ("임대차", lease), ("수익성 (필요월세)", rent)]
+    sections = [("기본 정보", basic), ("가격·일정", price), ("권리관계", rights), ("임대차", lease)]
+    if bldg:
+        sections.append(("건축물대장", bldg))
+    return sections + [("수익성 (필요월세)", rent)]
 
 
-# PNU 11번째 자리(필지구분). 토지이음은 1=일반, 2=산 이다. 경매(court_collect.make_pnu)는 이미 그렇게 만든다.
-# 온비드 ltnoPnu 는 건축물대장 API 의 platGbCd 와 같은 0=대지, 1=산 을 쓴다 (2026-12 온비드 1,295건 모두 0).
-# 0 을 그대로 보내면 토지이음이 'Code:4017 토지대장 연계-검색이 안되는 필지' 를 띄운다.
-ONBID_TO_EUM_LAND_TYPE = {"0": "1", "1": "2"}
-
-# 법정동코드 (행정표준코드관리시스템 전체자료 중 현존). 법원경매가 주는 법정동코드(srchHjguRdCd)는 일부 구가
-# 표준과 다르다: 고양 덕양구 41471(표준 41281), 금천구 11540(11545), 강북구 11300(11305), 광진구 11210(11215).
-# 토지이음은 표준 코드만 조회되므로, 앞 10자리가 표준에 없으면 '시도 시군구 읍면동' 이름으로 표준 코드를 찾는다.
-BJD_CODES_PATH = Path(__file__).resolve().parent / "data" / "bjd_codes.tsv"
-_BJD = {}
-
-
-def bjd_codes():
-    """({코드: 이름}, {이름: 코드}). 파일이 없으면 빈 표 (그때는 코드 교정 없이 원래 PNU 를 쓴다)."""
-    if not _BJD:
-        by_code = {}
-        if BJD_CODES_PATH.exists():
-            for line in BJD_CODES_PATH.read_text(encoding="utf-8").splitlines():
-                code, _, name = line.partition("\t")
-                if code.isdigit() and len(code) == 10:
-                    by_code[code] = name
-        _BJD["code"] = by_code
-        _BJD["name"] = {n: c for c, n in by_code.items()}
-    return _BJD["code"], _BJD["name"]
-
-
-def eum_pnu(row):
-    """토지이음 열람 주소에 넣을 19자리 PNU. 만들 수 없으면 ''."""
-    pnu = "".join(c for c in text(row.get("PNU")) if c.isdigit())
-    if len(pnu) != 19:
-        return ""
-    if row.get("출처") == "공매":
-        kind = ONBID_TO_EUM_LAND_TYPE.get(pnu[10])
-        if kind is None:
-            return ""
-        pnu = pnu[:10] + kind + pnu[11:]
-    elif not is_court(row):
-        return ""              # 출처를 모르면 필지구분을 어느 쪽으로 읽을지 모른다. 틀린 필지로 보내지 않는다
-    by_code, by_name = bjd_codes()
-    if by_code and pnu[:10] not in by_code:
-        name = " ".join(text(row.get(c)) for c in ("시도", "시군구", "읍면동") if text(row.get(c)))
-        code = by_name.get(name)
-        if not code:
-            return ""          # 표준 코드를 못 찾으면 틀린 필지로 보내지 않고 열람 첫 화면으로 보낸다
-        pnu = code + pnu[10:]
-    return pnu
+# 토지이음·건축물대장용 PNU 는 pnu.py 가 만든다 (출처마다 필지구분 체계가 다르다).
 
 
 def detail_links(row):
@@ -917,6 +973,7 @@ def main():
     CACHES["rights"] = load_json(RIGHTS_CACHE_PATH)
     CACHES["detail"] = load_json(DETAIL_CACHE_PATH)
     CACHES["aee"] = load_json(court_aee.AEE_CACHE_PATH)
+    CACHES["bldg"] = load_json(bldg_register.CACHE_PATH)
     clear_site_photos()
     data, details = build_data(stamp)
     note = ""
@@ -947,8 +1004,12 @@ def main():
     counts = ", ".join(f"{s['title']} {len(s['items'])}건" for s in data["sections"])
     with_photo = sum(1 for _, _, r in details if r.get("_사진"))
     with_aee = sum(1 for _, _, r in details if is_court(r) and aee_section(r))
+    bldg = [bldg_register.lookup(CACHES["bldg"], r) for _, _, r in details]
+    with_bldg = sum(1 for b in bldg if b)
+    with_unit = sum(1 for b in bldg if b and b["unit"])
     print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개 "
-          f"(사진 있는 물건 {with_photo} · 감정평가현황 있는 물건 {with_aee})")
+          f"(사진 있는 물건 {with_photo} · 감정평가현황 있는 물건 {with_aee} · "
+          f"건축물대장 있는 물건 {with_bldg}, 그중 호실 확정 {with_unit})")
 
 
 TEMPLATE = r"""<!doctype html>

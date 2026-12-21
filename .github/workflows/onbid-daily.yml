@@ -100,6 +100,14 @@ jobs:
           ONBID_KEY: ${{ secrets.ONBID_KEY }}
         run: python onbid_detail.py
 
+      - name: 2-2) 건축물대장 조회 (bldg_register.py)
+        # 상세 페이지 물건의 PNU 로 건축HUB 표제부·전유부를 받아 data/bldg_register_cache.json 에 지번 단위로 쌓는다.
+        # 하루 지번 30개·요청 300번까지 (API 한도 하루 10,000). 90일 지난 지번은 다시 받는다. 실패해도 사이트는 나간다.
+        continue-on-error: true
+        env:
+          ONBID_KEY: ${{ secrets.ONBID_KEY }}
+        run: python bldg_register.py
+
       - name: 3) 수익성/권리분석 컬럼 추가 (onbid_add_metrics.py)
         continue-on-error: true
         run: python onbid_add_metrics.py
