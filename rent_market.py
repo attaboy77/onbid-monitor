@@ -53,6 +53,15 @@ API
     아니면 연도를 가리지 않고 '건축연도반영' 에 까닭을 적는다 (YEAR_* 상수).
     물건의 연도는 건축물대장 사용승인일, 없으면 같은 지번 거래의 건축연도 (item_year).
 
+인수보증금을 넣은 판정과 넣지 않은 판정
+----------------------------------------
+    '시세판정' 은 낙찰가만으로 계산한 필요월세와, '보증금포함판정' 은 (낙찰가 + 인수보증금) 으로 다시 계산한
+    필요월세('보증금포함필요월세')와 견준 것이다. 기존 필요월세 칸과 순위는 건드리지 않는다.
+    떠안을 보증금이 없다고 확인된 것이 아니면 충족·미달 대신 '판정 보류' 로 두고 '보류사유' 를 적는다 (hold_reason).
+      공매: 매각물건명세서 같은 확인 자료가 없어 일괄 보류. 위험 표시가 없는 것이지 없다고 확인된 것이 아니다.
+      경매: 임차인·인수위험이 있는데 금액을 모르거나, 명세서를 아직 확인하지 못한 물건.
+    시세와 필요월세의 차이가 NEAR(5%) 이내면 충족이든 미달이든 '경계' 다 (중앙값 추정 오차 안).
+
 전월세전환율: data/jeonse_rates.json (수동 입력)
 ------------------------------------------------
     기준월을 숫자와 함께 둔다. 기준월이 RATE_STALE_MONTHS(6)개월보다 낡으면 실행할 때마다 경고한다 (rate_stale).
@@ -73,7 +82,9 @@ import requests
 import kst
 import bldg_register
 from bldg_register import ApiError, api_key, mask_key
-from onbid_telegram import is_missing
+from court_rights import deposit_unknown
+from onbid_collect2 import CATEGORIES, required_monthly_rent
+from onbid_telegram import is_court, is_missing, is_unverified
 from pnu import bjd_codes, eum_pnu
 
 DATA = Path(__file__).parent / "data"
@@ -104,6 +115,9 @@ MIN_DEALS = 5
 MIN_SHOWN = 3               # 거래가 이보다 적으면 중앙값이 곧 개별 계약 금액이라 적지 않는다
 AREA_TOL = 0.15
 YEAR_TOL = 10
+NEAR = 0.05
+HOLD = "판정 보류"
+HOLD_ONBID, HOLD_UNKNOWN, HOLD_UNVERIFIED = "공매", "보증금 모름", "명세서 미확인"
 YEAR_USED, YEAR_LOT, YEAR_UNKNOWN, YEAR_FEW = "반영", "같은 지번", "연도 모름", "거래 부족"
 RATE_STALE_MONTHS = 6
 # 민간임대도 '임대' 로 빠진다 (일산2차아이파크(민간임대) 136건은 시세의 0.91배라 시세에 가깝다).
@@ -366,14 +380,47 @@ def item_year(row, deals, jibun, bldg):
     return (year, "같은 지번 거래") if year else (None, "")
 
 
-def match(deals, jibun, area, need, rate, built=None):
-    """한 물건의 매칭. deals 는 같은 동의 거래, need 는 필요월세(만원), built 는 물건의 건축연도."""
-    near = [d for d in deals if abs(d[1] / area - 1) <= AREA_TOL]
-    lot = [d for d in near if d[0] and d[0] == jibun]
-    scope, used = ("같은 지번", lot) if sum(d[4] > 0 for d in lot) >= MIN_DEALS else ("같은 동", near)
+def near(values, need):
+    """시세 중앙값이 필요월세의 ±5% 안인지."""
+    return bool(values) and abs(statistics.median(values) / need - 1) <= NEAR + 1e-9      # 정확히 5% 도 경계
+
+
+def deposit_of(row):
+    v = pd.to_numeric(row.get("인수보증금"), errors="coerce")
+    return 0 if pd.isna(v) else float(v)
+
+
+def hold_reason(row):
+    """보증금을 넣은 판정을 보류하는 까닭. 판정할 수 있으면 ''."""
+    if not is_court(row):
+        return HOLD_ONBID
+    if deposit_unknown(row):
+        return HOLD_UNKNOWN
+    if not deposit_of(row) and (is_missing(row.get("권리확인")) or is_unverified(row)):
+        return HOLD_UNVERIFIED
+    return ""
+
+
+def deposit_need(row):
+    """(낙찰가 + 인수보증금) 으로 다시 계산한 필요월세 (만원). 떠안은 보증금에도 취득세를 붙인다 (보수적)."""
+    if not deposit_of(row):
+        return float(row["필요월세"]) / 10_000
+    tax = next(c["acq_tax_rate"] for c in CATEGORIES if c["slug"] == "residential")
+    return required_monthly_rent(float(row["가정낙찰가"]) + deposit_of(row), tax) / 10_000
+
+
+def match(deals, jibun, area, need, rate, built=None, full_need=None, hold=""):
+    """한 물건의 매칭. deals 는 같은 동의 거래, need 는 필요월세(만원), built 는 물건의 건축연도.
+
+    full_need 는 인수보증금까지 넣은 필요월세(만원, 없으면 need), hold 는 보류 사유.
+    """
+    full_need = full_need or need
+    similar = [d for d in deals if abs(d[1] / area - 1) <= AREA_TOL]
+    lot = [d for d in similar if d[0] and d[0] == jibun]
+    scope, used = ("같은 지번", lot) if sum(d[4] > 0 for d in lot) >= MIN_DEALS else ("같은 동", similar)
     year = YEAR_LOT if scope == "같은 지번" else YEAR_UNKNOWN if not built else YEAR_FEW
     if year == YEAR_FEW:
-        same_age = [d for d in near if d[8] and abs(d[8] - built) <= YEAR_TOL]
+        same_age = [d for d in similar if d[8] and abs(d[8] - built) <= YEAR_TOL]
         if sum(d[4] > 0 for d in same_age) >= MIN_DEALS:
             used, year = same_age, YEAR_USED
     wolse = [monthly(d, rate) for d in used if d[4] > 0]
@@ -385,7 +432,10 @@ def match(deals, jibun, area, need, rate, built=None):
         "매칭범위": scope, "건축연도반영": year, "표본건수": len(wolse) + len(extra), "실제월세건수": len(wolse), "전세건수": len(jeonse), "판정에쓴전세환산건수": len(extra),
         "실제월세_중앙값": med(wolse), "월세액_중앙값": med(cash), "전세환산_중앙값": med(jeonse), "시세월세": med(wolse + extra),
         "필요월세": round(need, 1), "시세판정": verdict(wolse + extra, need), "전세제외판정": verdict(wolse, need),
-        "월세액만판정": verdict(cash, need),
+        "월세액만판정": verdict(cash, need), "경계": "Y" if near(wolse + extra, need) else "",
+        "보증금포함필요월세": None if hold else round(full_need, 1),
+        "보증금포함판정": HOLD if hold else verdict(wolse + extra, full_need),
+        "보증금포함경계": "Y" if not hold and near(wolse + extra, full_need) else "", "보류사유": hold,
     }
 
 
@@ -407,7 +457,10 @@ def match_rows(rows, today, rates, shift=0.0, bldg=None):
         built, source = item_year(row, deals, jibun, bldg or {})
         out.append({**rec, "지역코드": code, "법정동": dong, "지번": jibun, "면적": area,
                     "건축연도": built, "연도출처": source,
-                    **match(deals, jibun, area, float(row["필요월세"]) / 10_000, rate, built),
+                    **match(deals, jibun, area, float(row["필요월세"]) / 10_000, rate, built,
+                            deposit_need(row), hold_reason(row)),
+                    "인수보증금": deposit_of(row) or None,
+                    "보증금배수": round(deposit_of(row) / float(row["가정낙찰가"]), 2) if deposit_of(row) else None,
                     "전환율": rate, "전환율지역": region, "전환율기준월": rates["기준월"]})
     return out
 
@@ -439,6 +492,10 @@ def main():
     out.to_csv(DATA / f"rent_match_{stamp}.csv", index=False, encoding="utf-8-sig")
     if "건축연도반영" in out:
         print(f"  건축연도 ±{YEAR_TOL}년: {out['건축연도반영'].value_counts().to_dict()}")
+    if "보증금포함판정" in out:
+        print(f"  보증금 포함 판정: {out['보증금포함판정'].value_counts().to_dict()} · 보류 사유 "
+              f"{out.loc[out['보류사유'].fillna('') != '', '보류사유'].value_counts().to_dict()} · "
+              f"경계 {int((out['보증금포함경계'] == 'Y').sum())}건")
     print(f"  시세 매칭 {len(out)}건: {out['시세판정'].value_counts().to_dict()} · 전세 환산을 쓴 물건 "
           f"{int((out.get('판정에쓴전세환산건수', pd.Series(dtype=float)).fillna(0) > 0).sum())}건 · 전세를 빼면 판정이 달라지는 물건 "
           f"{int((out['시세판정'] != out['전세제외판정']).sum())}건")

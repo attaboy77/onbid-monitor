@@ -7,7 +7,8 @@ import build_site as bs  # noqa: E402
 
 BASE = {"유형": "연립다세대", "법정동": "내유동", "매칭범위": "같은 동", "건축연도": 2003.0, "연도출처": "건축물대장",
         "건축연도반영": "반영", "표본건수": 7, "실제월세건수": 7, "판정에쓴전세환산건수": 0, "시세월세": 70.0, "월세액_중앙값": 60.0,
-        "필요월세": 65.0, "시세판정": "충족", "월세액만판정": "충족", "전환율": 6.2, "전환율지역": "경기", "전환율기준월": "2026-10"}
+        "필요월세": 65.0, "시세판정": "충족", "월세액만판정": "충족", "전환율": 6.2, "전환율지역": "경기", "전환율기준월": "2026-10",
+        "경계": "", "보증금포함판정": "충족", "보증금포함필요월세": 65.0, "보증금포함경계": "", "보류사유": "", "인수보증금": None, "보증금배수": None}
 
 
 def page(**kw):
@@ -28,11 +29,27 @@ def test_cash_only_shortfall():
     assert bs.CASH_SHORT not in page(월세액만판정="미달", 시세판정="미달")     # 이미 미달이면 덧붙이지 않는다
 
 
-def test_inherited_deposit_is_said():
-    row = {"_시세": BASE, "_위험임차인": True}
-    assert bs.rent_record(row)["mktDep"] and bs.NO_DEPOSIT in dict(bs.rent_section(row))["시세 판정"]
-    assert not bs.rent_record({"_시세": BASE})["mktDep"] and bs.NO_DEPOSIT not in page()
-    assert not bs.rent_record({**row, "_시세": {**BASE, "시세판정": "미달"}})["mktDep"]
+def test_both_verdicts_and_deposit_multiple():
+    m = {**BASE, "보증금포함판정": "미달", "보증금포함필요월세": 310.0, "인수보증금": 460_000_000.0, "보증금배수": 62.84}
+    rec = bs.rent_record({"_시세": m})
+    assert (rec["mktV"], rec["mktBid"], rec["mktDep"]) == ("미달", "충족", "인수보증금 4.6억 (낙찰가의 62.8배)")
+    rows = dict(bs.rent_section({"_시세": m}))
+    assert "미달" in rows["보증금 포함 판정"] and "310.0만원" in rows["보증금 포함 판정"]
+    assert "충족" in rows["낙찰가만 판정"] and "넣지 않은 값" in rows["낙찰가만 판정"]
+    assert "173배" in bs.deposit_text({**m, "보증금배수": 173.23})
+    assert bs.deposit_text(BASE) == "인수보증금 없음"
+
+
+def test_hold_reasons_are_written():
+    for reason, word in (("공매", "확인된 것이 아니어서"), ("보증금 모름", "0원으로 보면 안"), ("명세서 미확인", "아직 확인하지 못해")):
+        rows = dict(bs.rent_section({"_시세": {**BASE, "보증금포함판정": "판정 보류", "보류사유": reason, "보증금포함필요월세": None}}))
+        assert "판정 보류" in rows["보증금 포함 판정"] and word in rows["보증금 포함 판정"] and "없음" != rows["인수보증금"]
+
+
+def test_near_and_basement():
+    html = page(경계="Y", 보증금포함경계="Y")
+    assert "충족 · 경계" in html and "5% 이내" in html and "경계" not in page()
+    assert bs.BASEMENT_NOTE in dict(bs.rent_section({"_시세": BASE, "지하여부": "Y"}))["주의"] and bs.BASEMENT_NOTE not in page()
 
 
 def test_detached_house_is_reference_only():

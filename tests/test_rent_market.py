@@ -113,6 +113,33 @@ def test_jeonse_rate_cannot_move_verdict_when_wolse_is_enough():
     assert rm.match(rows, "9", 50, 60, 5.0)["시세판정"] != rm.match(rows, "9", 50, 60, 6.0)["시세판정"]
 
 
+def test_hold_reasons():
+    court = {"출처": "경매", "권리확인": "명세서", "인수위험": "", "선순위임차인수": 0, "인수보증금": 0}
+    assert rm.hold_reason(court) == ""
+    assert rm.hold_reason({**court, "출처": "공매", "인수보증금": 5_000_000}) == rm.HOLD_ONBID       # 공매는 일괄 보류
+    assert rm.hold_reason({**court, "선순위임차인수": 1}) == rm.HOLD_UNKNOWN
+    assert rm.hold_reason({**court, "선순위임차인수": 1, "인수보증금": 30_000_000}) == ""
+    assert rm.hold_reason({**court, "권리확인": None}) == rm.HOLD_UNVERIFIED
+
+
+def test_deposit_verdict_beside_bid_verdict():
+    row = {"필요월세": 400_000, "가정낙찰가": 50_000_000, "인수보증금": 200_000_000}
+    assert rm.deposit_need({**row, "인수보증금": 0}) == 40
+    full = rm.deposit_need(row)
+    assert full * 10_000 == rm.required_monthly_rent(250_000_000, 0.011)
+    m = rm.match([deal(0, 50)] * 5, "9", 50, 40, 6.0, full_need=full)
+    assert (m["시세판정"], m["보증금포함판정"]) == ("충족", "미달")
+    m = rm.match([deal(0, 50)] * 5, "9", 50, 40, 6.0, full_need=40, hold=rm.HOLD_ONBID)
+    assert (m["시세판정"], m["보증금포함판정"], m["보증금포함필요월세"]) == ("충족", "판정 보류", None)
+
+
+@pytest.mark.parametrize("rent, label", [(64, ("충족", "Y")), (63, ("충족", "Y")), (57, ("미달", "Y")), (56, ("미달", "")), (64.1, ("충족", ""))])
+def test_near_five_percent_both_sides(rent, label):
+    need = 60 if rent != 64 else 62
+    m = rm.match([deal(0, rent)] * 5, "9", 50, need, 6.0)
+    assert (m["시세판정"], m["경계"]) == label == (m["보증금포함판정"], m["보증금포함경계"])
+
+
 def test_public_name_filter():
     for name in ("향동마을4단지(임대)", "LH수서2단지아파트", "LH(179-2)", "고양장항LH1단지", "엘에이치3단지", "오류동행복주택"):
         assert rm.PUBLIC_RE.search(name), name
