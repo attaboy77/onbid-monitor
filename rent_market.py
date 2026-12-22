@@ -20,7 +20,10 @@ API
 
 캐시: data/rent/{지역코드}/{계약년월}.json
 ------------------------------------------
-    {"RH": {"내유동": [[지번, 전용면적, 층, 보증금(만원), 월세(만원), 계약일, 구분, 공공임대(0/1)], …]}, "Apt": …, "SH": …}
+    {"RH": {"내유동": [[지번, 전용면적, 층, 보증금(만원), 월세(만원), 계약일, 구분, 공공임대(0/1), 건축연도], …]}, "Apt": …, "SH": …}
+    원본 거래는 커밋하지 않는다 (.gitignore). 저장소가 공개라 지번·면적·층·금액·계약일이 모이면 특정 세대의
+    임대차 조건이 된다. GitHub Actions 캐시로만 넘기고, 캐시가 없으면 12개월을 다시 받는다.
+    커밋하는 것은 물건별 집계(data/rent_match_날짜.csv)뿐이고, 거래가 MIN_SHOWN(3)건 미만이면 금액을 비운다.
     받은 날은 data/rent/index.json 에 따로 둔다 (자료가 그대로면 월 파일이 바뀌지 않는다).
     전환율을 곱하지 않은 원본만 둔다. 전환율이 바뀌어도 다시 받을 필요가 없다.
     건물명은 두지 않고 공공임대로 보이는지만 남긴다 (시세보다 훨씬 싸서 매칭에서 뺀다).
@@ -32,6 +35,7 @@ API
     월세 > 0 이면 실제 월세, 월세 0 이고 보증금만 있으면 전세다. 건수·중앙값 칸이 따로 있다.
     월세 거래의 보증금도 필요월세(보증금 0 가정)와 맞추려고 전환율로 환산해 더한다.
     판정은 실제 월세가 MIN_DEALS(5)건 이상이면 그것만으로 하고, 모자랄 때만 전세 환산분을 보탠다.
+    '월세액만판정' 은 보증금을 빼고 실제 월세 거래의 월세액 중앙값만 필요월세와 견준 것이다.
     '전세제외판정' 은 전세 환산분을 빼고 다시 본 판정이다 (전환율에 얼마나 기대는지 보려는 칸).
 
 전월세전환율: data/jeonse_rates.json (수동 입력)
@@ -81,9 +85,11 @@ CALLS_PER_RUN = 3000        # API 하나의 하루 한도 10,000 보다 넉넉�
 FAIL_STOP = 5               # 실패가 이만큼 쌓이면 남은 조회를 그만둔다
 
 MIN_DEALS = 5
+MIN_SHOWN = 3               # 거래가 이보다 적으면 중앙값이 곧 개별 계약 금액이라 적지 않는다
 AREA_TOL = 0.15
 RATE_STALE_MONTHS = 6
-PUBLIC_RE = re.compile(r"임대|엘에이치|LH|행복주택|장기전세", re.I)
+# LH 는 앞뒤가 영문자가 아닐 때만 (BETHELHOUSE 같은 이름이 걸렸다)
+PUBLIC_RE = re.compile(r"임대|엘에이치(?!케이)|(?<![A-Za-z])LH(?![A-Za-z])|행복주택|장기전세", re.I)
 
 
 # ---------------------------------------------------------------------------
@@ -149,10 +155,11 @@ def compact(kind, items):
         if area is None or deposit is None or rent is None:
             continue
         name = _s(it.get("aptNm") or it.get("mhouseNm"))
-        floor, day = _num(it.get("floor")), _num(it.get("dealDay"))
+        floor, day, built = _num(it.get("floor")), _num(it.get("dealDay")), _num(it.get("buildYear"))
         out.setdefault(_s(it.get("umdNm")), []).append([
             _s(it.get("jibun")), round(area, 2), None if floor is None else int(floor), int(deposit), int(rent),
-            None if day is None else int(day), _s(it.get("contractType")), int(bool(PUBLIC_RE.search(name)))])
+            None if day is None else int(day), _s(it.get("contractType")), int(bool(PUBLIC_RE.search(name))),
+            None if not built else int(built)])
     # 응답 순서가 바뀌어도 파일이 바뀌지 않게 정렬한다
     return {dong: sorted(rows, key=lambda r: json.dumps(r, ensure_ascii=False)) for dong, rows in sorted(out.items())}
 
@@ -329,11 +336,13 @@ def match(deals, jibun, area, need, rate):
     wolse = [monthly(d, rate) for d in used if d[4] > 0]
     jeonse = [monthly(d, rate) for d in used if d[4] == 0 and d[3] > 0]
     extra = jeonse if len(wolse) < MIN_DEALS else []
-    med = lambda v: round(statistics.median(v), 1) if v else None  # noqa: E731
+    cash = [d[4] for d in used if d[4] > 0]
+    med = lambda v: round(statistics.median(v), 1) if len(v) >= MIN_SHOWN else None  # noqa: E731
     return {
         "매칭범위": scope, "실제월세건수": len(wolse), "전세건수": len(jeonse), "판정에쓴전세환산건수": len(extra),
-        "실제월세_중앙값": med(wolse), "전세환산_중앙값": med(jeonse), "시세월세": med(wolse + extra),
+        "실제월세_중앙값": med(wolse), "월세액_중앙값": med(cash), "전세환산_중앙값": med(jeonse), "시세월세": med(wolse + extra),
         "필요월세": round(need, 1), "시세판정": verdict(wolse + extra, need), "전세제외판정": verdict(wolse, need),
+        "월세액만판정": verdict(cash, need),
     }
 
 

@@ -13,7 +13,7 @@ RATES = {"기준월": "2026-10", "전환율": {"연립다세대": {"경기": 6.0
 
 
 def deal(deposit, rent, area=50.0, jibun="1-1", public=0):
-    return [jibun, area, 2, deposit, rent, 1, "", public]
+    return [jibun, area, 2, deposit, rent, 1, "", public, 2000]
 
 
 def test_regions_are_standard_codes():
@@ -50,9 +50,9 @@ def test_saved_rates_cover_every_kind_and_region():
 
 
 def test_compact_reads_commas_and_drops_unreadable():
-    base = {"umdNm": "내유동", "jibun": 648, "excluUseAr": 39, "floor": 2, "dealDay": 3, "contractType": " "}
+    base = {"umdNm": "내유동", "jibun": 648, "excluUseAr": 39, "floor": 2, "dealDay": 3, "buildYear": 1999, "contractType": " "}
     got = rm.compact("RH", [{**base, "deposit": "5,000", "monthlyRent": 10}, {**base, "deposit": " ", "monthlyRent": 10}])
-    assert got == {"내유동": [["648", 39.0, 2, 5000, 10, 3, "", 0]]}
+    assert got == {"내유동": [["648", 39.0, 2, 5000, 10, 3, "", 0, 1999]]}
     apt = rm.compact("Apt", [{**base, "deposit": 1, "monthlyRent": 1, "aptNm": "향동마을4단지(임대)"}])
     assert apt["내유동"][0][7] == 1
     assert json.loads(rm.cache_text({"RH": got, "SH": {}})) == {"RH": got, "SH": {}}
@@ -71,6 +71,27 @@ def test_jeonse_only_when_short_and_flip_visible():
     assert (m["시세판정"], m["전세제외판정"]) == ("충족", "미달")
     m = rm.match([deal(20000, 0)], "9", 50, 60, 6.0)
     assert (m["시세판정"], m["전세제외판정"]) == ("충족", "자료없음")
+
+
+def test_cash_only_verdict_and_few_deals_hidden():
+    m = rm.match([deal(4000, 50)] * 5 + [deal(20000, 0)] * 2, "9", 50, 60, 6.0)
+    assert (m["시세월세"], m["월세액_중앙값"]) == (70, 50)
+    assert (m["시세판정"], m["월세액만판정"]) == ("충족", "미달")
+    assert m["전세건수"] == 2 and m["전세환산_중앙값"] is None          # 1~2건이면 개별 계약 금액이 드러난다
+    m = rm.match([deal(0, 77)], "9", 50, 60, 6.0)
+    assert m["시세판정"] == "충족" and 77 not in m.values()
+
+
+def test_public_name_filter():
+    for name in ("향동마을4단지(임대)", "LH수서2단지아파트", "LH(179-2)", "고양장항LH1단지", "엘에이치3단지", "오류동행복주택"):
+        assert rm.PUBLIC_RE.search(name), name
+    for name in ("BETHELHOUSE", "CLHOUSE", "PhilHeim", "엘에이치케이빌딩", "래미안포레"):
+        assert not rm.PUBLIC_RE.search(name), name
+
+
+def test_raw_deals_are_ignored_by_git():
+    root = pathlib.Path(rm.__file__).parent
+    assert "data/rent/" in (root / ".gitignore").read_text(encoding="utf-8").splitlines()
 
 
 def test_deposit_converted_area_and_lot():

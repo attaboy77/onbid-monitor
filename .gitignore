@@ -22,3 +22,7 @@ tests/*.local.txt
 
 # 물건 사진 캐시 (GitHub Actions 캐시로만 넘긴다. 절대 커밋 금지 - git 이력에 남으면 지울 수 없다)
 photo_cache/
+
+# 전월세 실거래 원본 (GitHub Actions 캐시로만 넘긴다. 절대 커밋 금지 - 지번·면적·층·금액·계약일이 모이면
+# 특정 세대의 임대차 조건이 되고, 공개 저장소의 git 이력에 남으면 지울 수 없다. 지워지면 rent_market.py 가 다시 받는다)
+data/rent/
