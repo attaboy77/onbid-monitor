@@ -47,6 +47,7 @@ import pandas as pd
 
 import bldg_register
 from onbid_collect2 import ASSUMED_WIN_RATE, MIN_PRICE_CAP, MIN_PRICE_MARKUP
+import aee_match
 import court_aee
 import kst
 import name_guard
@@ -668,6 +669,9 @@ AEE_SHOWN = ["00083001", "00083003", "00083006", "00083014", "00083026", "000830
 AEE_EMPTY_RE = re.compile(r"[\s\-.·~]*(?:해당\s*(?:사항)?\s*없음)?[\s\-.·~]*")
 
 
+AEE_NOT_FOUND = "이 물건의 요항표를 찾지 못했습니다"
+
+
 def aee_title(it):
     """화면에 쓰는 제목: 코드표 제목에서 괄호 부분을 뗀다 ('기타참고사항(임대관례 및 기타)' → '기타참고사항').
     저장본의 제목은 그대로 둔다."""
@@ -680,7 +684,9 @@ def aee_section(row):
 
     표(토지·구분건물·공장 …)마다 처음 나온 순서로 묶는다. 묶음 안에서는 AEE_SHOWN 순서로 늘 보이는 항목을
     앞에 두고, 나머지는 순번 순서로 뒤에 붙여 접어 둔다. 내용이 '--.'·'해당없음' 뿐인 항목은 뺀다.
-    글은 저장할 때 가렸지만 페이지에 쓰기 직전에 mask_out 으로 한 번 더 가린다."""
+    글은 저장할 때 가렸지만 페이지에 쓰기 직전에 mask_out 으로 한 번 더 가린다.
+    한 사건에 여러 물건의 설명이 섞여 있으면 aee_match 가 이 물건 부분만 고른다. 맞는 부분이 없으면
+    틀린 설명 대신 AEE_NOT_FOUND 한 줄만 보여 준다."""
     try:
         entry = CACHES["aee"].get(court_aee.case_key(row["법원"], row["사건번호"])) or {}
     except (KeyError, TypeError):
@@ -695,6 +701,10 @@ def aee_section(row):
         items.append((it, body))
     if not items:
         return None
+    items, picked = aee_match.pick(items, row)
+    items = [(it, body) for it, body in items if not AEE_EMPTY_RE.fullmatch(body)]
+    if not items:
+        return f'<p class="hint">{AEE_NOT_FOUND}</p>'
     h = escape
 
     def order(pair):
@@ -719,8 +729,10 @@ def aee_section(row):
     toggle = (f'<button type="button" class="aee-tg" data-n="{hidden}" hidden>나머지 {hidden}개 항목 펼치기</button>'
               if hidden else "")
     one = "" if len(tables) > 1 else f' · {h(court_aee.TABLE_NAMES.get(tables[0], "감정평가요항표"))}'
+    note = ("같은 사건의 감정평가요항표 중 이 물건에 해당하는 부분입니다." if picked == "picked"
+            else "같은 사건의 감정평가요항표입니다.")
     # 접기는 스크립트가 건다 (스크립트가 없으면 다 보인다). 펼치기 버튼도 그때 보인다.
-    return (f'<div class="aee"><p class="hint aee-note">같은 사건의 감정평가요항표입니다.{one}</p>'
+    return (f'<div class="aee"><p class="hint aee-note">{note}{one}</p>'
             + "".join(blocks) + toggle + "</div>")
 
 
@@ -1034,12 +1046,14 @@ def main():
     (SITE_DIR / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
     counts = ", ".join(f"{s['title']} {len(s['items'])}건" for s in data["sections"])
     with_photo = sum(1 for _, _, r in details if r.get("_사진"))
-    with_aee = sum(1 for _, _, r in details if is_court(r) and aee_section(r))
+    aee = [aee_section(r) for _, _, r in details if is_court(r)]
+    no_aee = sum(1 for a in aee if a and AEE_NOT_FOUND in a)
+    with_aee = sum(1 for a in aee if a) - no_aee
     bldg = [bldg_register.lookup(CACHES["bldg"], r) for _, _, r in details]
     with_bldg = sum(1 for b in bldg if b)
     with_unit = sum(1 for b in bldg if b and b["unit"])
     print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개 "
-          f"(사진 있는 물건 {with_photo} · 감정평가현황 있는 물건 {with_aee} · "
+          f"(사진 있는 물건 {with_photo} · 감정평가현황 있는 물건 {with_aee}, 맞는 요항표 못 찾음 {no_aee} · "
           f"건축물대장 있는 물건 {with_bldg}, 그중 호실 확정 {with_unit})")
 
 
