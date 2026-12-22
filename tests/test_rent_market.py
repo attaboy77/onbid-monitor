@@ -12,8 +12,8 @@ import rent_market as rm  # noqa: E402
 RATES = {"기준월": "2026-10", "전환율": {"연립다세대": {"경기": 6.0, "서울 강북지역": 6.0}}}
 
 
-def deal(deposit, rent, area=50.0, jibun="1-1", public=0):
-    return [jibun, area, 2, deposit, rent, 1, "", public, 2000]
+def deal(deposit, rent, area=50.0, jibun="1-1", public=0, year=2000):
+    return [jibun, area, 2, deposit, rent, 1, "", public, year]
 
 
 def test_regions_are_standard_codes():
@@ -80,6 +80,37 @@ def test_cash_only_verdict_and_few_deals_hidden():
     assert m["전세건수"] == 2 and m["전세환산_중앙값"] is None          # 1~2건이면 개별 계약 금액이 드러난다
     m = rm.match([deal(0, 77)], "9", 50, 60, 6.0)
     assert m["시세판정"] == "충족" and 77 not in m.values()
+
+
+def test_build_year_window():
+    rows = [deal(0, 90, year=2018)] * 9 + [deal(0, 40, year=1990)] * 5
+    m = rm.match(rows, "9", 50, 60, 6.0, 2000)
+    assert (m["건축연도반영"], m["표본건수"], m["시세월세"], m["시세판정"]) == ("반영", 5, 40, "미달")
+    m = rm.match(rows, "9", 50, 60, 6.0)
+    assert (m["건축연도반영"], m["표본건수"], m["시세판정"]) == ("연도 모름", 14, "충족")
+    m = rm.match(rows[:-1], "9", 50, 60, 6.0, 2000)          # ±10년이 4건뿐이면 연도를 가리지 않는다
+    assert (m["건축연도반영"], m["표본건수"], m["시세판정"]) == ("거래 부족", 13, "충족")
+    assert rm.match(rows, "1-1", 50, 60, 6.0, 2000)["건축연도반영"] == "같은 지번"
+
+
+def test_item_year_sources():
+    row = {"출처": "경매", "PNU": "1130010300107330000", "시도": "서울특별시", "시군구": "강북구", "읍면동": "수유동"}
+    def bldg(*days):
+        return {"11305-10300-0-0733-0000": {"titles": [{"동": f"{i}동", "사용승인일": d, "주부속": "주건축물"} for i, d in enumerate(days)], "units": {}}}
+    deals = [deal(0, 1, jibun="733", year=1995)]
+    assert rm.item_year(row, deals, "733", bldg("2003-05-01")) == (2003, "건축물대장")
+    assert rm.item_year(row, deals, "733", bldg("1985-01-01", "2020-01-01")) == (1995, "같은 지번 거래")
+    assert rm.item_year(row, deals, "9", {}) == (None, "")
+    assert rm.item_year(row, deals + [deal(0, 1, jibun="733", year=2020)], "733", {}) == (None, "")
+
+
+def test_jeonse_rate_cannot_move_verdict_when_wolse_is_enough():
+    """전세제외판정 == 시세판정 은 월세 5건 이상이면 구조상 늘 같다. 전환율은 월세 보증금 쪽으로만 들어온다."""
+    rows = [deal(2000, 50)] * 5 + [deal(50000, 0)] * 30
+    for rate in (1.0, 6.0, 15.0):
+        m = rm.match(rows, "9", 50, 60, rate)
+        assert m["시세판정"] == m["전세제외판정"] and m["시세월세"] == m["실제월세_중앙값"]
+    assert rm.match(rows, "9", 50, 60, 5.0)["시세판정"] != rm.match(rows, "9", 50, 60, 6.0)["시세판정"]
 
 
 def test_public_name_filter():

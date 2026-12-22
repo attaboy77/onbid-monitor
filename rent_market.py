@@ -36,7 +36,22 @@ API
     월세 거래의 보증금도 필요월세(보증금 0 가정)와 맞추려고 전환율로 환산해 더한다.
     판정은 실제 월세가 MIN_DEALS(5)건 이상이면 그것만으로 하고, 모자랄 때만 전세 환산분을 보탠다.
     '월세액만판정' 은 보증금을 빼고 실제 월세 거래의 월세액 중앙값만 필요월세와 견준 것이다.
-    '전세제외판정' 은 전세 환산분을 빼고 다시 본 판정이다 (전환율에 얼마나 기대는지 보려는 칸).
+    '전세제외판정' 은 전세 환산분을 빼고 다시 본 판정이다.
+
+    전환율은 두 군데에 들어간다: (가) 전세 거래의 환산, (나) 월세 거래의 보증금 환산.
+    '전세제외판정' 은 (가) 만 뺀다. 월세가 MIN_DEALS 건 이상이면 (가) 는 처음부터 계산에 없으므로 두 판정은
+    늘 같다 (구조상 같은 것이지 우연이 아니다). 둘이 다를 수 있는 것은 월세가 모자란 물건뿐이고, 그런 물건이
+    같게 나온 것은 그때의 전환율·필요월세에서 그랬을 뿐이다.
+    그러니 두 판정이 같다고 전환율과 무관한 것이 아니다. (나) 는 모든 물건의 시세를 움직인다.
+    2026-12-22 실측 (80건, 그중 월세 모자란 물건 1건): 전세 쪽 전환율만 ±4%p → 판정 변화 0건,
+    보증금 쪽만 -1%p → 2건, -2%p → 7건, +1.93%p → 6건. 전환율과 상관없는 판정은 '월세액만판정' 이다.
+
+건축연도: 같은 동이라도 신축과 구축의 월세가 크게 다르다
+--------------------------------------------------------
+    같은 동 연립 30~60㎡ 에서 2015년 이후 건물의 ㎡당 월세가 2000년 이전 건물의 1.48배다 (147개 동 중앙값).
+    물건의 건축연도를 알고, 같은 동에서 ±YEAR_TOL(10)년인 실제 월세가 MIN_DEALS 건 이상이면 그 거래만 쓴다.
+    아니면 연도를 가리지 않고 '건축연도반영' 에 까닭을 적는다 (YEAR_* 상수).
+    물건의 연도는 건축물대장 사용승인일, 없으면 같은 지번 거래의 건축연도 (item_year).
 
 전월세전환율: data/jeonse_rates.json (수동 입력)
 ------------------------------------------------
@@ -56,6 +71,7 @@ import pandas as pd
 import requests
 
 import kst
+import bldg_register
 from bldg_register import ApiError, api_key, mask_key
 from onbid_telegram import is_missing
 from pnu import bjd_codes, eum_pnu
@@ -87,7 +103,11 @@ FAIL_STOP = 5               # 실패가 이만큼 쌓이면 남은 조회를 그
 MIN_DEALS = 5
 MIN_SHOWN = 3               # 거래가 이보다 적으면 중앙값이 곧 개별 계약 금액이라 적지 않는다
 AREA_TOL = 0.15
+YEAR_TOL = 10
+YEAR_USED, YEAR_LOT, YEAR_UNKNOWN, YEAR_FEW = "반영", "같은 지번", "연도 모름", "거래 부족"
 RATE_STALE_MONTHS = 6
+# 민간임대도 '임대' 로 빠진다 (일산2차아이파크(민간임대) 136건은 시세의 0.91배라 시세에 가깝다).
+# 필터를 꺼도 판정이 바뀌는 물건이 없어 그대로 둔다 (2026-12-22, 80건).
 # LH 는 앞뒤가 영문자가 아닐 때만 (BETHELHOUSE 같은 이름이 걸렸다)
 PUBLIC_RE = re.compile(r"임대|엘에이치(?!케이)|(?<![A-Za-z])LH(?![A-Za-z])|행복주택|장기전세", re.I)
 
@@ -328,25 +348,48 @@ def verdict(values, need):
     return "충족" if statistics.median(values) >= need else "미달"
 
 
-def match(deals, jibun, area, need, rate):
-    """한 물건의 매칭. deals 는 같은 동의 거래, need 는 필요월세(만원)."""
+def one_year(years):
+    """연도들이 사실상 하나면(1년 안쪽) 그 연도, 여러 동이 섞였으면 None."""
+    years = [int(y) for y in years if y and int(y) > 1900]
+    return statistics.mode(years) if years and max(years) - min(years) <= 1 else None
+
+
+def item_year(row, deals, jibun, bldg):
+    """(건축연도, 출처). 대장에서 동을 골랐으면 그 동, 못 골랐으면 모든 동의 연도가 같을 때만."""
+    found = bldg_register.lookup(bldg, row)
+    if found:
+        titles = [found["title"]] if found["title"] else found["main"]
+        year = one_year([(t.get("사용승인일") or "")[:4] for t in titles])
+        if year:
+            return year, "건축물대장"
+    year = one_year([d[8] for d in deals if d[0] and d[0] == jibun])
+    return (year, "같은 지번 거래") if year else (None, "")
+
+
+def match(deals, jibun, area, need, rate, built=None):
+    """한 물건의 매칭. deals 는 같은 동의 거래, need 는 필요월세(만원), built 는 물건의 건축연도."""
     near = [d for d in deals if abs(d[1] / area - 1) <= AREA_TOL]
     lot = [d for d in near if d[0] and d[0] == jibun]
     scope, used = ("같은 지번", lot) if sum(d[4] > 0 for d in lot) >= MIN_DEALS else ("같은 동", near)
+    year = YEAR_LOT if scope == "같은 지번" else YEAR_UNKNOWN if not built else YEAR_FEW
+    if year == YEAR_FEW:
+        same_age = [d for d in near if d[8] and abs(d[8] - built) <= YEAR_TOL]
+        if sum(d[4] > 0 for d in same_age) >= MIN_DEALS:
+            used, year = same_age, YEAR_USED
     wolse = [monthly(d, rate) for d in used if d[4] > 0]
     jeonse = [monthly(d, rate) for d in used if d[4] == 0 and d[3] > 0]
     extra = jeonse if len(wolse) < MIN_DEALS else []
     cash = [d[4] for d in used if d[4] > 0]
     med = lambda v: round(statistics.median(v), 1) if len(v) >= MIN_SHOWN else None  # noqa: E731
     return {
-        "매칭범위": scope, "실제월세건수": len(wolse), "전세건수": len(jeonse), "판정에쓴전세환산건수": len(extra),
+        "매칭범위": scope, "건축연도반영": year, "표본건수": len(wolse) + len(extra), "실제월세건수": len(wolse), "전세건수": len(jeonse), "판정에쓴전세환산건수": len(extra),
         "실제월세_중앙값": med(wolse), "월세액_중앙값": med(cash), "전세환산_중앙값": med(jeonse), "시세월세": med(wolse + extra),
         "필요월세": round(need, 1), "시세판정": verdict(wolse + extra, need), "전세제외판정": verdict(wolse, need),
         "월세액만판정": verdict(cash, need),
     }
 
 
-def match_rows(rows, today, rates, shift=0.0):
+def match_rows(rows, today, rates, shift=0.0, bldg=None):
     """물건별 매칭 결과. 금액은 만원. shift 는 전환율을 %p 로 움직여 보는 값."""
     window, loaded, out = months(today), {}, []
     for row in rows:
@@ -360,8 +403,11 @@ def match_rows(rows, today, rates, shift=0.0):
             loaded[(code, kind)] = load_deals(code, kind, window)
         region = rate_region(code)
         rate = rates["전환율"][KINDS[kind]][region] + shift
+        deals = loaded[(code, kind)].get(dong, [])
+        built, source = item_year(row, deals, jibun, bldg or {})
         out.append({**rec, "지역코드": code, "법정동": dong, "지번": jibun, "면적": area,
-                    **match(loaded[(code, kind)].get(dong, []), jibun, area, float(row["필요월세"]) / 10_000, rate),
+                    "건축연도": built, "연도출처": source,
+                    **match(deals, jibun, area, float(row["필요월세"]) / 10_000, rate, built),
                     "전환율": rate, "전환율지역": region, "전환율기준월": rates["기준월"]})
     return out
 
@@ -384,11 +430,15 @@ def main():
         else:
             print("  ! ONBID_KEY 가 없어 전월세 실거래를 받지 않습니다.")
     df = load_section("residential", stamp)
-    out = pd.DataFrame(match_rows(df.to_dict("records"), today, rates))
+    out = pd.DataFrame(match_rows(df.to_dict("records"), today, rates, bldg=load_json(bldg_register.CACHE_PATH)))
+    if "건축연도" in out:
+        out["건축연도"] = out["건축연도"].astype("Int64")
     if out.empty:
         print("  주택 물건이 없습니다.")
         return
     out.to_csv(DATA / f"rent_match_{stamp}.csv", index=False, encoding="utf-8-sig")
+    if "건축연도반영" in out:
+        print(f"  건축연도 ±{YEAR_TOL}년: {out['건축연도반영'].value_counts().to_dict()}")
     print(f"  시세 매칭 {len(out)}건: {out['시세판정'].value_counts().to_dict()} · 전세 환산을 쓴 물건 "
           f"{int((out.get('판정에쓴전세환산건수', pd.Series(dtype=float)).fillna(0) > 0).sum())}건 · 전세를 빼면 판정이 달라지는 물건 "
           f"{int((out['시세판정'] != out['전세제외판정']).sum())}건")

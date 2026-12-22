@@ -46,6 +46,7 @@ from urllib.parse import quote
 import pandas as pd
 
 import bldg_register
+import rent_market
 from onbid_collect2 import ASSUMED_WIN_RATE, MIN_PRICE_CAP, MIN_PRICE_MARKUP
 import aee_match
 import court_aee
@@ -75,6 +76,7 @@ from onbid_telegram import (
     map_address,
     map_link,
     load_section,
+    read_csv,
     is_unverified,
     risk_parts,
     short_name,
@@ -171,7 +173,101 @@ def to_record(row):
         "new": str(row.get("신규") or "") == "Y",
         "hold": str(row.get("_보류") or ""),   # 계산 보류 사유 (onbid_telegram.hold_reasons)
         "thumb": (row.get("_사진") or {}).get("thumb", ""),
+        **rent_record(row),
     }
+
+
+def rent_record(row):
+    """목록의 '월세 시세' 칸."""
+    info = rent_info(row.get("_시세"))
+    if info is None:
+        return {"mkt": None}
+    return {"mkt": info["value"], "mktT": info["text"], "mktV": info["verdict"], "mktN": info["n"],
+            "mktCash": info["cash"], "mktDep": info["verdict"] == "충족" and bool(row.get("_위험임차인")), "mktYear": info["year"][0]}
+
+
+# ---------------------------------------------------------------------------
+# 월세 시세 (rent_market 의 data/rent_match_날짜.csv). 주택만. 순위에는 쓰지 않는다.
+# ---------------------------------------------------------------------------
+
+CASH_SHORT = "월세 현금만으로는 미달"
+NO_DEPOSIT = "인수보증금 미포함"     # 필요월세는 낙찰가만으로 계산한다. 떠안을 보증금이 있으면 충족이 후하다
+RENT_REF = "참고"
+YEAR_SHORT = {      # 건축연도를 가리지 못한 까닭 (목록용, 상세용)
+    rent_market.YEAR_UNKNOWN: ("연도 미반영", "건축연도를 몰라 신축·구축을 가리지 않고 비교했습니다."),
+    rent_market.YEAR_FEW: ("연도 미반영", f"건축연도 ±{rent_market.YEAR_TOL}년인 월세 거래가 {rent_market.MIN_DEALS}건이 안 돼 "
+                           "신축·구축을 가리지 않고 비교했습니다."),
+}
+
+
+def load_rent_match(stamp):
+    """{(출처, 물건관리번호): 매칭 결과}. 파일이 없으면 빈 dict (칸이 '-' 로 나온다)."""
+    df = read_csv(OUT_DIR / f"rent_match_{stamp}.csv")
+    if df is None or df.empty or "표본건수" not in df.columns:
+        return {}
+    return {(r["출처"], r["물건관리번호"]): r for r in df.to_dict("records")}
+
+
+def rent_info(m):
+    """매칭 결과 → 화면에 쓸 값. 시세가 없으면 None.
+
+    단독·다가구는 지번이 없고 면적 기준(연면적)도 달라 충족/미달 대신 '참고' 로만 둔다.
+    """
+    if not m or is_missing(m.get("표본건수")) or not int(m["표본건수"]):
+        return None
+    ref = m["유형"] == rent_market.KINDS["SH"]
+    value = num(m.get("시세월세"))
+    return {
+        "value": value,
+        "text": "거래 적음" if value is None else f"{value:,.0f}만",
+        "verdict": RENT_REF if ref else m["시세판정"],
+        "n": int(m["표본건수"]),
+        "cash": not ref and m["시세판정"] == "충족" and m["월세액만판정"] == "미달",
+        "year": YEAR_SHORT.get(m["건축연도반영"], ("", "")),
+    }
+
+
+def rent_section(row):
+    """상세 페이지 월세 시세: [(제목, html)]. 매칭 결과가 없으면 None."""
+    m = row.get("_시세")
+    info = rent_info(m)
+    if info is None:
+        return None
+    h = escape
+    man = lambda v: "-" if is_missing(v) else f"{float(v):,.1f}만원"  # noqa: E731
+    if info["verdict"] == RENT_REF:
+        head = (f'<span class="warn">{RENT_REF}</span><div class="hint">단독·다가구 실거래는 지번이 없고 면적도 건물 전체가 아닌 '
+                '계약면적이라, 필요월세와 견준 충족·미달을 내지 않습니다.</div>')
+    else:
+        cls = "warn" if info["verdict"] == "미달" else ""
+        head = f'<strong class="{cls}">{h(info["verdict"])}</strong> <span class="hint-in">(필요월세 {man(m["필요월세"])})</span>'
+        if info["cash"]:
+            head += (f'<div class="warn">{CASH_SHORT}</div>'
+                     '<div class="hint">보증금을 월세로 환산해 더해야 필요월세를 넘습니다. 전환율에 기대는 판정입니다.</div>')
+        if info["verdict"] == "충족" and bool(row.get("_위험임차인")):
+            head += (f'<div class="warn">{NO_DEPOSIT}</div>'
+                     '<div class="hint">필요월세는 낙찰가만으로 계산했습니다. 임차인 보증금을 떠안으면 필요월세가 더 커집니다.</div>')
+    n_wolse, n_jeonse = int(m["실제월세건수"]), int(m["판정에쓴전세환산건수"])
+    sample = f"<strong>{info['n']}건</strong> <span class=\"hint-in\">(실제 월세 {n_wolse}건"
+    sample += f" + 전세 환산 {n_jeonse}건)</span>" if n_jeonse else ")</span>"
+    scope = f"{m['매칭범위']} ({m['법정동']}) · 전용면적 ±{rent_market.AREA_TOL:.0%} · 최근 {rent_market.MONTHS}개월"
+    if m["건축연도반영"] == rent_market.YEAR_USED:
+        scope += f" · 건축연도 ±{rent_market.YEAR_TOL}년"
+    scope = h(scope)
+    if info["year"][1]:
+        scope += f'<div class="warn">{h(info["year"][1])}</div>'
+    built = "모름" if is_missing(m.get("건축연도")) else f"{int(m['건축연도'])}년 ({m['연도출처']})"
+    return [
+        ("시세 판정", head),
+        ("시세 월세", ('거래가 적어 금액을 적지 않습니다' if info["value"] is None else f"<strong>{man(m['시세월세'])}</strong>")
+         + ' <span class="hint-in">(보증금 0 기준, 거래 중앙값)</span>'),
+        ("월세 현금만", man(m.get("월세액_중앙값")) + ' <span class="hint-in">(보증금을 뺀 월세액 중앙값)</span>'),
+        ("비교한 거래", sample),
+        ("비교 범위", scope),
+        ("물건 건축연도", h(built)),
+        ("전월세전환율", h(f"연 {float(m['전환율']):g}% ({m['전환율지역']}, {m['전환율기준월']} 기준)")),
+        ("주의", '<span class="hint">국토교통부 전월세 실거래가. 층과 지하 여부, 집 상태는 반영하지 않았습니다. 순위에는 쓰지 않습니다.</span>'),
+    ]
 
 
 def appr_ratio(row):
@@ -286,6 +382,7 @@ def build_data(stamp):
     """(목록 페이지용 데이터, [(상세 페이지 id, 섹션 제목, 원본 행)]) 를 만든다."""
     data = {"stamp": stamp, "sections": []}
     details, used = [], set()
+    market = load_rent_match(stamp)
     for slug, title, rank_col, _ in SECTIONS:
         df = load_section(slug, stamp)
         records = []
@@ -293,6 +390,7 @@ def build_data(stamp):
             r = r.copy()
             r["_page"] = page_id(r, used)
             r["_사진"] = photo_set(r)
+            r["_시세"] = market.get((r["출처"], r.get("물건관리번호"))) if slug == "residential" else None
             records.append(to_record(r))
             details.append((r["_page"], title, r))
         data["sections"].append({
@@ -889,6 +987,10 @@ def detail_rows(row, stamp=""):
             rent.append(("판정", h(text(row.get("판정")))))
 
     bldg = bldg_section(row, stamp or kst.today())
+    tail = [("수익성 (필요월세)", rent)]
+    market = rent_section(row)
+    if market:
+        tail.append(("월세 시세 (전월세 실거래)", market))
     if court:
         sections = [("기본 정보", basic), ("가격·일정", price)]
         schedule = schedule_section(row, stamp)
@@ -903,12 +1005,11 @@ def detail_rows(row, stamp=""):
             sections.append(("감정평가현황", aee))
         if bldg:
             sections.append(("건축물대장", bldg))
-        sections.append(("수익성 (필요월세)", rent))
-        return sections
+        return sections + tail
     sections = [("기본 정보", basic), ("가격·일정", price), ("권리관계", rights), ("임대차", lease)]
     if bldg:
         sections.append(("건축물대장", bldg))
-    return sections + [("수익성 (필요월세)", rent)]
+    return sections + tail
 
 
 # 토지이음·건축물대장용 PNU 는 pnu.py 가 만든다 (출처마다 필지구분 체계가 다르다).
@@ -1051,10 +1152,13 @@ def main():
     with_aee = sum(1 for a in aee if a) - no_aee
     bldg = [bldg_register.lookup(CACHES["bldg"], r) for _, _, r in details]
     with_bldg = sum(1 for b in bldg if b)
+    rents = [i for _, _, r in details if (i := rent_info(r.get("_시세")))]
     with_unit = sum(1 for b in bldg if b and b["unit"])
     print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개 "
           f"(사진 있는 물건 {with_photo} · 감정평가현황 있는 물건 {with_aee}, 맞는 요항표 못 찾음 {no_aee} · "
-          f"건축물대장 있는 물건 {with_bldg}, 그중 호실 확정 {with_unit})")
+          f"건축물대장 있는 물건 {with_bldg}, 그중 호실 확정 {with_unit} · "
+          f"월세 시세 있는 물건 {len(rents)}, 현금만으로는 미달 {sum(i['cash'] for i in rents)}, "
+          f"참고 {sum(i['verdict'] == RENT_REF for i in rents)})")
 
 
 TEMPLATE = r"""<!doctype html>
@@ -1144,6 +1248,8 @@ tr.risk2 td:first-child { box-shadow: inset 3px 0 var(--rights-text); }
 .new { color: var(--new); font-weight: 700; font-size: 11px; margin-left: 4px; }
 .warnN { color: var(--warn); font-weight: 700; }
 .unk { color: var(--muted); font-size: 12px; }
+.mk { display: block; font-size: 12px; color: var(--muted); }
+.mk.warnN { color: var(--warn); }
 .empty { padding: 32px; text-align: center; color: var(--muted); }
 tr.holdhead td { background: var(--bg); color: var(--warn); font-weight: 700; padding-top: 14px; white-space: normal; }
 tr.held td { color: var(--muted); }
@@ -1222,6 +1328,8 @@ const COLS = [
   { key: "rent", label: "필요월세", n: true },
   { key: "pyRent", label: "평당필요월세", n: true },
   { key: "flRent", label: "1층환산 평당", n: true, onlyCommercial: true },
+  // 같은 동 전월세 실거래 중앙값(보증금 0 기준)과 거래 건수. 순위에는 쓰지 않는다
+  { key: "mkt", label: "월세 시세", n: true, onlyResidential: true },
   { key: "failed", label: "유찰", n: true },
   { key: "deadline", label: "입찰·매각일", text: true },
   { key: "verdict", label: "판정", text: true },
@@ -1234,7 +1342,8 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function cols() {
-  return COLS.filter((c) => !c.onlyCommercial || DATA.sections[state.tab].slug === "commercial");
+  const slug = DATA.sections[state.tab].slug;
+  return COLS.filter((c) => (!c.onlyCommercial || slug === "commercial") && (!c.onlyResidential || slug === "residential"));
 }
 
 function renderTabs() {
@@ -1281,6 +1390,12 @@ function cell(c, it) {
     case "rent": return `<td class="n">${k}${esc(it.rentT)}</td>`;
     case "pyRent": return `<td class="n">${k}${esc(it.pyRentT)}</td>`;
     case "flRent": return `<td class="n">${k}${esc(it.flRentT)}</td>`;
+    case "mkt": return it.mktV
+      ? `<td class="n">${k}${esc(it.mktT)} <span class="${it.mktV === "충족" ? "" : "warnN"}">${esc(it.mktV)}</span>` +
+        `<span class="mk"><b>거래 ${it.mktN}건</b>${it.mktYear ? " · " + esc(it.mktYear) : ""}</span>` +
+        (it.mktCash ? `<span class="mk warnN">월세 현금만으로는 미달</span>` : "") +
+        (it.mktDep ? `<span class="mk warnN">인수보증금 미포함</span>` : "") + `</td>`
+      : `<td class="n">${k}-</td>`;
     case "failed": return `<td class="n">${k}<span class="${it.failed >= 3 ? "warnN" : ""}">${it.failed}회</span></td>`;
     case "deadline": return `<td>${k}${esc(it.deadline || "-")}</td>`;
     case "verdict": return it.verdict ? `<td>${k}${esc(it.verdict)}</td>` : `<td class="hideM">-</td>`;
