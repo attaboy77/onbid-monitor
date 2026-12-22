@@ -209,11 +209,33 @@ YEAR_SHORT = {      # 건축연도를 가리지 못한 까닭 (목록용, 상세
 
 
 def load_rent_match(stamp):
-    """{(출처, 물건관리번호): 매칭 결과}. 파일이 없으면 빈 dict (칸이 '-' 로 나온다)."""
-    df = read_csv(OUT_DIR / f"rent_match_{stamp}.csv")
-    if df is None or df.empty or "보증금포함판정" not in df.columns:
-        return {}
-    return {(r["출처"], r["물건관리번호"]): r for r in df.to_dict("records")}
+    """({(출처, 물건관리번호): 매칭 결과}, 계산한 날짜). 그날 파일이 없으면 가장 최근 것을 쓴다. 아예 없으면 ({}, '')."""
+    days = sorted((p.stem[-10:] for p in OUT_DIR.glob("rent_match_????-??-??.csv") if p.stem[-10:] <= stamp), reverse=True)
+    for day in days:
+        df = read_csv(OUT_DIR / f"rent_match_{day}.csv")
+        if df is not None and not df.empty and "보증금포함판정" in df.columns:
+            return {(r["출처"], r["물건관리번호"]): {**r, "_날짜": day} for r in df.to_dict("records")}, day
+    return {}, ""
+
+
+def rent_match_of(row, market):
+    """이 물건의 매칭 결과. 지난 날짜 결과인데 그 뒤 최저가·인수보증금이 바뀌었으면 판정이 틀리므로 쓰지 않는다."""
+    m = market.get((row["출처"], row.get("물건관리번호")))
+    if not m or is_missing(m.get("필요월세")):
+        return m
+    same_need = abs(float(m["필요월세"]) - (num(row.get("필요월세")) or 0) / 10_000) < 0.11
+    same_deposit = (num(m.get("인수보증금")) or 0) == rent_market.deposit_of(row)
+    return m if same_need and same_deposit else None
+
+
+def rent_note(stamp, day):
+    """머리말에 붙일 전월세 수집 실패 안내. 정상이면 ''."""
+    status = load_json(rent_market.STATUS_PATH)
+    held = status.get("날짜") == stamp and status.get("유지")
+    if not held and day == stamp:
+        return ""
+    why = f" ({status['사유']})" if held else ""
+    return f" · ⚠ 전월세 실거래 수집 실패{why}. " + (f"월세 시세는 {day} 에 계산한 값입니다" if day else "월세 시세를 표시하지 못합니다")
 
 
 def rent_info(m):
@@ -411,7 +433,8 @@ def build_data(stamp):
     """(목록 페이지용 데이터, [(상세 페이지 id, 섹션 제목, 원본 행)]) 를 만든다."""
     data = {"stamp": stamp, "sections": []}
     details, used = [], set()
-    market = load_rent_match(stamp)
+    market, day = load_rent_match(stamp)
+    data["rentNote"] = rent_note(stamp, day)
     for slug, title, rank_col, _ in SECTIONS:
         df = load_section(slug, stamp)
         records = []
@@ -419,7 +442,7 @@ def build_data(stamp):
             r = r.copy()
             r["_page"] = page_id(r, used)
             r["_사진"] = photo_set(r)
-            r["_시세"] = market.get((r["출처"], r.get("물건관리번호"))) if slug == "residential" else None
+            r["_시세"] = rent_match_of(r, market) if slug == "residential" else None
             records.append(to_record(r))
             details.append((r["_page"], title, r))
         data["sections"].append({
@@ -1164,6 +1187,7 @@ def main():
                 stamp, data, details = prev, prev_data, prev_details
                 break
 
+    note += escape(data.pop("rentNote", ""))
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     html = TEMPLATE.replace("__DATA__", payload).replace("__STAMP__", stamp).replace("__NOTE__", note)
 

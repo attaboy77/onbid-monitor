@@ -180,9 +180,9 @@ def cache(tmp_path, monkeypatch):
 
 def test_second_run_fetches_only_three_months(cache):
     first, same, nextday = Fake(4), Fake(4), Fake(4)
-    assert rm.collect(first, "2026-12-22") == (12, 0)
-    assert rm.collect(same, "2026-12-22") == (0, 0) and same.calls == 0
-    assert rm.collect(nextday, "2026-12-23") == (3, 0)
+    assert rm.collect(first, "2026-12-22") == (12, 0, 12)
+    assert rm.collect(same, "2026-12-22") == (0, 0, 0) and same.calls == 0
+    assert rm.collect(nextday, "2026-12-23") == (3, 0, 3)
     assert {ym for _, ym in nextday.asked} == {"202610", "202611", "202612"}
     rm.collect(Fake(4), "2027-01-02")
     assert not (cache / "41281/202601.json").exists() and (cache / "41281/202701.json").exists()
@@ -190,8 +190,8 @@ def test_second_run_fetches_only_three_months(cache):
 
 def test_zero_and_shrunk_months_do_not_overwrite(cache):
     rm.collect(Fake(4), "2026-12-22")
-    assert rm.collect(Fake(1), "2026-12-23") == (0, 0)
-    got, failed = rm.collect(Fake(0), "2026-12-23")            # 틀린 지역코드도 '정상 0건' 으로 온다
+    assert rm.collect(Fake(1), "2026-12-23") == (0, 0, 3)
+    got, failed, _ = rm.collect(Fake(0), "2026-12-23")            # 틀린 지역코드도 '정상 0건' 으로 온다
     assert got == 0 and failed == 2
     assert rm.count(rm.load_json(cache / "41281/202611.json")) == 12
 
@@ -202,3 +202,96 @@ def test_renamed_field_is_an_error(cache, capsys):
             return [{**it, "monthlyRent": None} for it in super().month(*a)]
     assert rm.collect(Renamed(4), "2026-12-22")[0] == 0
     assert "못 읽음" in capsys.readouterr().out
+
+
+# --- 2026-12-22 Actions: 336개 중 9개만 받고 자료없음 48건으로 멀쩡한 결과를 덮었다 ---------------------
+
+class Flaky(Fake):
+    """앞의 good 번만 되고 나머지는 연결이 끊긴다."""
+    def __init__(self, good):
+        super().__init__(4)
+        self.good = good
+
+    def month(self, *a):
+        if self.calls >= self.good:
+            raise rm.ApiError("ConnectionError RemoteDisconnected")
+        return super().month(*a)
+
+
+@pytest.fixture
+def run(cache, monkeypatch):
+    """main() 을 임시 폴더에서 돌린다. 어제 결과가 이미 있다."""
+    import onbid_telegram as ot
+    monkeypatch.setattr(rm, "DATA", cache)
+    monkeypatch.setattr(rm, "STATUS_PATH", cache / "rent_status.json")
+    monkeypatch.setattr(rm, "WORKERS", 1)
+    monkeypatch.setattr(rm, "api_key", lambda: "k")
+    monkeypatch.setattr(rm.kst, "today", lambda: "2026-12-22")
+    monkeypatch.setattr(rm.sys, "argv", ["rent_market.py", "2026-12-22"])
+    monkeypatch.setattr(ot, "load_section", lambda *a: rm.pd.DataFrame([{"출처": "공매", "물건관리번호": "1", "용도": "아파트"}]))
+    out = cache / "rent_match_2026-12-22.csv"
+    out.write_text("어제 결과", encoding="utf-8")
+
+    def go(client):
+        monkeypatch.setattr(rm, "Client", lambda key: client)
+        code = 0
+        try:
+            rm.main()
+        except SystemExit as exc:
+            code = exc.code
+        return code, out.read_text(encoding="utf-8-sig"), rm.load_json(rm.STATUS_PATH)
+    return go
+
+
+def test_failed_collection_keeps_last_result_and_exits_nonzero(run, capsys):
+    code, text, status = run(Flaky(9))           # 12개월 중 3개월만 받는다
+    assert code == 1 and text == "어제 결과"
+    assert status["유지"] and (status["받음"], status["받을것"]) == (3, 12)
+    assert "::error::" in capsys.readouterr().out
+
+
+def test_good_collection_writes(run):
+    code, text, status = run(Fake(4))
+    assert code == 0 and text.startswith("출처") and not status["유지"]
+
+
+def test_gate_thresholds(cache):
+    assert "받음 9/336" in rm.gate(9, 336, "2026-12-22")
+    assert "1곳" in rm.gate(12, 12, "2026-12-22")                        # 비율이 좋아도 캐시가 비어 있으면 안 쓴다
+    rm.collect(Fake(4), "2026-12-22")
+    assert rm.gate(80, 100, "2026-12-22") == rm.gate(0, 0, "2026-12-22") == rm.gate(None, None, "2026-12-22") == ""
+    assert rm.gate(79, 100, "2026-12-22")
+
+
+def test_second_round_retries_failed_months(cache):
+    class Once(Fake):
+        def month(self, kind, code, ym):
+            if (code, ym) not in self.asked:
+                self.asked.append((code, ym))
+                raise rm.ApiError("끊김")
+            return super().month(kind, code, ym)
+    assert rm.collect(Once(4), "2026-12-22") == (12, 0, 12)
+
+
+def test_client_reuses_connection_and_backs_off(monkeypatch):
+    waits, sessions = [], []
+
+    class Session:
+        def __init__(self):
+            sessions.append(self)
+            self.n = 0
+
+        def get(self, *a, **k):
+            self.n += 1
+            if self.n in (1, 2):
+                raise rm.requests.ConnectionError("Remote end closed")
+            class R:
+                status_code = 200
+                json = staticmethod(lambda: {"response": {"header": {"resultCode": "000"}, "body": {"totalCount": 0, "items": ""}}})
+            return R()
+    monkeypatch.setattr(rm.requests, "Session", Session)
+    monkeypatch.setattr(rm.time, "sleep", waits.append)
+    c = rm.Client("k")
+    assert c.page("RH", "41281", "202611", 1) == ([], 0) and c.page("RH", "41281", "202610", 1) == ([], 0)
+    assert len(sessions) == 1 and (c.calls, c.retries) == (4, 2)
+    assert [w for w in waits if w != rm.GAP] == list(rm.RETRY_WAITS[:2])

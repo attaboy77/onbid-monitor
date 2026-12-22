@@ -63,6 +63,9 @@ DETAIL_COLUMNS = [
 ]
 
 TIMEOUT = 15            # 초
+# Actions 러너(미국)에서 apis.data.go.kr 로 새 연결을 열면 셋 중 하나꼴로 10초 멈췄다가 끊긴다. 간격을 늘려도 같고,
+# 열린 연결을 계속 쓰면 거의 안 끊긴다 (2026-12-22 실측, rent_market.py 머리말). 그래서 연결을 재사용한다.
+SESSION = requests.Session()
 MAX_RETRIES = 3         # 타임아웃 등 일시적 오류일 때 추가 시도 횟수 (최대 1 + 3번 요청)
 RETRY_BASE_DELAY = 2    # 재시도 간격: 2초, 4초, 8초
 ABORT_AFTER = 3         # 재시도까지 다 실패한 물건이 연달아 이만큼이면 남은 물건은 건너뛴다
@@ -85,7 +88,7 @@ def get_with_retry(params, label):
     """타임아웃·연결 오류·5xx·429 면 간격을 두고 다시 요청한다. 그 밖의 오류는 바로 올린다."""
     for attempt in range(MAX_RETRIES + 1):
         try:
-            r = requests.get(ENDPOINT, params=params, headers=HEADERS, timeout=TIMEOUT)
+            r = SESSION.get(ENDPOINT, params=params, headers=HEADERS, timeout=TIMEOUT)
             if r.status_code < 500 and r.status_code != 429:
                 return r
             error = requests.HTTPError(f"HTTP {r.status_code}", response=r)

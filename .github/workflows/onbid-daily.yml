@@ -120,11 +120,23 @@ jobs:
       - name: 2-3) 주택 전월세 실거래 수집·매칭 (rent_market.py)
         # 28개 지역의 연립다세대·아파트·단독다가구 전월세를 data/rent/{지역코드}/{계약년월}.json 에 쌓는다 (커밋하지 않음).
         # 지난 달은 다시 받지 않고 최근 3개월만 날마다 받는다 (하루 250~400요청, API 한도 하루 10,000).
-        # 물건별 매칭 결과는 data/rent_match_날짜.csv. 아직 사이트·텔레그램에는 쓰지 않는다. 실패해도 사이트는 나간다.
+        # 물건별 매칭 결과는 data/rent_match_날짜.csv. 받은 비율이 80% 아래면 새로 쓰지 않고 실패로 끝난다 (지난 결과 유지).
+        # 실패해도 사이트는 나가고, 바로 아래 단계가 텔레그램으로 알리고, 맨 끝 단계가 실행을 빨간색으로 끝낸다.
+        id: rent
         continue-on-error: true
         env:
           ONBID_KEY: ${{ secrets.ONBID_KEY }}
         run: python rent_market.py
+
+      - name: 2-3b) 전월세 수집 확인 (rent_alert.py)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          RENT_OUTCOME: ${{ steps.rent.outcome }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python rent_alert.py
 
       - name: 전월세 실거래 캐시 저장
         # 뒤 단계가 실패해도 이미 받은 달은 남긴다.
@@ -221,6 +233,13 @@ jobs:
           curl -sS -o /dev/null -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "text=🚨 경매·공매 일일 수집 워크플로가 실패했습니다. 데이터·웹페이지가 갱신되지 않았을 수 있습니다. ${RUN_URL}" || true
+
+      - name: 전월세 수집이 실패했으면 실행을 실패로 끝낸다
+        # 커밋·산출물 업로드가 끝난 뒤라 사이트 배포(deploy)는 그대로 나간다. '실패 알림' 뒤에 둬서 알림이 두 번 가지 않게 한다.
+        if: ${{ !cancelled() && steps.rent.outcome == 'failure' }}
+        run: |
+          echo "::error::전월세 실거래 수집이 실패해 월세 시세를 새로 쓰지 못했습니다. '2-3)' 단계 로그를 보세요."
+          exit 1
 
   deploy:
     # collect 가 끝난 뒤 배포한다. 저장소 Settings > Pages > Source 를 'GitHub Actions' 로 둬야 한다.

@@ -92,6 +92,9 @@ PAGE_ROWS = 100             # API 최대
 MAX_PAGES = 40              # 한 지번 전유부 4,000호까지. 넘으면 그 지번 전유부는 받지 않는다
 TIMEOUT = 20
 MAX_RETRIES = 2
+# Actions 러너(미국)에서 apis.data.go.kr 로 새 연결을 열면 셋 중 하나꼴로 10초 멈췄다가 끊긴다. 간격을 늘려도 같고,
+# 열린 연결을 계속 쓰면 거의 안 끊긴다 (2026-12-22 실측, rent_market.py 머리말). 그래서 연결을 재사용한다.
+SESSION = requests.Session()
 
 PYEONG = 3.3058            # onbid_add_metrics.PY_SQMS 와 같은 값 (평수 계산에 쓴 값)
 LOT_KEY_RE = re.compile(r"\d{5}-\d{5}-[012]-\d{4}-\d{4}")
@@ -174,7 +177,7 @@ class Client:
         for attempt in range(MAX_RETRIES + 1):
             self.calls += 1
             try:
-                r = requests.get(ENDPOINT + op, params=params, timeout=TIMEOUT)
+                r = SESSION.get(ENDPOINT + op, params=params, timeout=TIMEOUT)
                 if r.status_code >= 500 or r.status_code == 429:
                     raise ApiError(f"HTTP {r.status_code}")
                 data = r.json()

@@ -30,6 +30,20 @@ API
     최근 REFRESH_MONTHS(3)개월만 날마다 다시 받는다 (계약 후 30일 안에 신고하므로 뒤늦게 는다).
     그 전 달은 3개월 창을 벗어난 뒤에 받은 적이 있으면 다시 받지 않는다 (due).
 
+연결을 재사용한다 (Client)
+--------------------------
+    2026-12-22 Actions 실행에서 336개 중 9개만 받았다 (RemoteDisconnected). 같은 요청을 조건만 바꿔 재 보니
+      Actions 새 연결 · 0.3초 간격   24/72 실패      Actions 새 연결 · 1.5초 간격   19/36 실패
+      Actions 새 연결 · 동시 4개      3/72 실패      Actions 연결 재사용 · 0.3초     1/72 실패
+      내 PC 는 네 조건 모두           0/288 실패
+    요청 속도나 동시성이 아니라 러너에서 새 연결을 열 때 끊긴다 (늘 10.35초 멈췄다가 끊김). 스레드마다 연결을
+    하나씩 열어 두고 쓰고, 끊기면 간격을 늘려 다시 연다.
+
+못 받은 날은 지난 결과를 그대로 둔다 (gate)
+--------------------------------------------
+    받은 비율이 MIN_RATE(80%) 아래거나, 캐시에 MIN_MONTHS(10)개월이 안 되는 지역이 있으면 rent_match CSV 를 새로 쓰지
+    않고 종료 코드 1 로 끝낸다. 결과는 data/rent_status.json 에 남겨 사이트 머리말과 텔레그램(rent_alert.py)이 알린다.
+
 실제 월세와 전세 환산을 섞지 않는다
 -----------------------------------
     월세 > 0 이면 실제 월세, 월세 0 이고 보증금만 있으면 전세다. 건수·중앙값 칸이 따로 있다.
@@ -71,6 +85,7 @@ import json
 import re
 import statistics
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -91,6 +106,7 @@ DATA = Path(__file__).parent / "data"
 CACHE_DIR = DATA / "rent"
 INDEX_PATH = CACHE_DIR / "index.json"
 RATES_PATH = DATA / "jeonse_rates.json"
+STATUS_PATH = DATA / "rent_status.json"
 
 ENDPOINT = "https://apis.data.go.kr/1613000/RTMSDataSvc{0}Rent/getRTMSDataSvc{0}Rent"
 KINDS = {"RH": "연립다세대", "Apt": "아파트", "SH": "단독다가구"}
@@ -106,10 +122,14 @@ MONTHS = 12
 REFRESH_MONTHS = 3
 PAGE_ROWS = 1000
 TIMEOUT = 40
-MAX_RETRIES = 2
-WORKERS = 4
+RETRY_WAITS = (1, 3, 8, 15)  # 재시도 전 대기(초). 첫 시도까지 모두 5번
+GAP = 0.2                   # 요청 사이 간격(초), 스레드마다
+WORKERS = 3
+ROUNDS = 2                  # 못 받은 달은 한 바퀴 더 돈다
+TIME_LIMIT = 15 * 60        # 이 시간을 넘기면 남은 달은 다음 실행으로 미룬다 (받은 달은 캐시에 남는다)
+MIN_RATE = 0.8
+MIN_MONTHS = 10
 CALLS_PER_RUN = 3000        # API 하나의 하루 한도 10,000 보다 넉넉히 아래
-FAIL_STOP = 5               # 실패가 이만큼 쌓이면 남은 조회를 그만둔다
 
 MIN_DEALS = 5
 MIN_SHOWN = 3               # 거래가 이보다 적으면 중앙값이 곧 개별 계약 금액이라 적지 않는다
@@ -200,25 +220,35 @@ def compact(kind, items):
 
 class Client:
     def __init__(self, key, budget=CALLS_PER_RUN):
-        self.key, self.budget, self.calls = key, budget, 0
+        self.key, self.budget, self.calls, self.retries = key, budget, 0, 0
+        self.lock, self.local = threading.Lock(), threading.local()
+
+    def session(self):
+        if not hasattr(self.local, "session"):
+            self.local.session = requests.Session()
+        return self.local.session
 
     def page(self, kind, code, ym, page):
         params = {"serviceKey": self.key, "_type": "json", "LAWD_CD": code, "DEAL_YMD": ym,
                   "numOfRows": PAGE_ROWS, "pageNo": page}
-        for attempt in range(MAX_RETRIES + 1):
-            if self.calls >= self.budget:
-                raise ApiError("이번 실행 요청 한도")
-            self.calls += 1
+        for wait in (*RETRY_WAITS, None):
+            with self.lock:
+                if self.calls >= self.budget:
+                    raise ApiError("이번 실행 요청 한도")
+                self.calls += 1
+            time.sleep(GAP)
             try:
-                r = requests.get(ENDPOINT.format(kind), params=params, timeout=TIMEOUT)
+                r = self.session().get(ENDPOINT.format(kind), params=params, timeout=TIMEOUT)
                 if r.status_code != 200:
                     raise ApiError(f"HTTP {r.status_code}")
                 data = r.json()["response"]
                 break
             except (requests.RequestException, ValueError, KeyError, TypeError, ApiError) as exc:
-                if attempt == MAX_RETRIES:
+                if wait is None:
                     raise ApiError(mask_key(f"{type(exc).__name__} {exc}")[:200]) from None
-                time.sleep(2 * (attempt + 1))
+                with self.lock:
+                    self.retries += 1
+                time.sleep(wait)
         head = data.get("header") or {}
         if str(head.get("resultCode")) not in ("000", "00"):
             raise ApiError(f"resultCode {head.get('resultCode')} {head.get('resultMsg')}")
@@ -276,37 +306,40 @@ def load_json(path):
 
 
 def collect(client, today):
+    """(받은 달, 못 받은 달, 받을 달) 수."""
+    started = time.monotonic()
     index = load_json(INDEX_PATH)
     window = months(today)
     jobs = [(c, ym) for ym in reversed(window) for c in REGIONS
             if not cache_path(c, ym).exists() or due(index.get(f"{c}|{ym}"), ym, today)]
     print(f"  전월세 실거래: 지역 {len(REGIONS)} × {len(window)}개월 중 받을 것 {len(jobs)}개")
-    failed = []
+    late = lambda: time.monotonic() - started > TIME_LIMIT  # noqa: E731
 
     def one(job):
-        if len(failed) >= FAIL_STOP:
-            return job, None
+        if late():
+            return job, None, "시간 초과"
         try:
-            return job, fetch(client, *job, today)
+            return job, fetch(client, *job, today), ""
         except ApiError as exc:
-            failed.append(job)
-            print(f"    ! {job[0]} {job[1]}: {exc}")
-            return job, None
+            return job, None, str(exc)
 
-    got = 0
-    with ThreadPoolExecutor(WORKERS) as pool:
-        for (code, ym), entry in pool.map(one, jobs):
-            if entry is None:
-                continue
-            path = cache_path(code, ym)
-            old = count(load_json(path))
-            if count(entry) < old / 2:          # 일부만 온 응답으로 멀쩡한 달을 덮지 않는다
-                print(f"    ! {code} {ym}: {old}건 → {count(entry)}건으로 줄어 덮어쓰지 않음")
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(cache_text(entry), encoding="utf-8", newline="\n")
-            index[f"{code}|{ym}"] = today
-            got += 1
+    got, done, pending = 0, 0, jobs
+    for turn in range(ROUNDS):
+        failed = []
+        with ThreadPoolExecutor(WORKERS) as pool:
+            for (code, ym), entry, error in pool.map(one, pending):
+                done += 1
+                if done % 50 == 0:
+                    print(f"    {done}개째 · 받음 {got} · 요청 {client.calls}번 · {time.monotonic() - started:.0f}초", flush=True)
+                if entry is None:
+                    failed.append((code, ym))
+                    if error != "시간 초과":
+                        print(f"    ! {code} {ym}: {error}", flush=True)
+                    continue
+                got += store(code, ym, entry, index, today)
+        pending = failed
+        if not pending or late():
+            break
     keep = set(window)
     for path in CACHE_DIR.glob("*/*.json"):     # 12개월 창을 벗어난 달
         if re.fullmatch(r"\d{6}", path.stem) and path.stem not in keep:
@@ -314,10 +347,35 @@ def collect(client, today):
     index = {k: v for k, v in sorted(index.items()) if k.split("|")[1] in keep}
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     INDEX_PATH.write_text(json.dumps(index, indent=0) + "\n", encoding="utf-8", newline="\n")
-    print(f"  받음 {got} · 실패 {len(failed)} · 요청 {client.calls}번")
-    if len(failed) >= FAIL_STOP:
-        print("::warning::전월세 실거래 조회 실패가 많아 중간에 그만뒀습니다. 지난 캐시로 맞춥니다.")
-    return got, len(failed)
+    print(f"  받음 {got}/{len(jobs)} · 실패 {len(pending)} · 요청 {client.calls}번 (재시도 {getattr(client, 'retries', 0)}) · "
+          f"{time.monotonic() - started:.0f}초")
+    return got, len(pending), len(jobs)
+
+
+def store(code, ym, entry, index, today):
+    """한 달치를 캐시에 쓴다. 썼으면 1."""
+    path = cache_path(code, ym)
+    old = count(load_json(path))
+    if count(entry) < old / 2:          # 일부만 온 응답으로 멀쩡한 달을 덮지 않는다
+        print(f"    ! {code} {ym}: {old}건 → {count(entry)}건으로 줄어 덮어쓰지 않음")
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(cache_text(entry), encoding="utf-8", newline="\n")
+    index[f"{code}|{ym}"] = today
+    return 1
+
+
+def gate(got, total, today):
+    """매칭 결과를 새로 쓰면 안 되는 까닭. 써도 되면 ''. total 이 None 이면 받기를 하지 않은 실행(--match-only)."""
+    if total and got / total < MIN_RATE:
+        return f"받음 {got}/{total} ({got / total:.0%})"
+    short = [c for c in REGIONS if sum(cache_path(c, ym).exists() for ym in months(today)) < MIN_MONTHS]
+    return f"{MIN_MONTHS}개월치가 안 되는 지역 {len(short)}곳" if short else ""
+
+
+def write_status(stamp, got, total, reason):
+    STATUS_PATH.write_text(json.dumps({"날짜": stamp, "받을것": total, "받음": got, "유지": bool(reason), "사유": reason},
+                                      ensure_ascii=False, indent=1) + "\n", encoding="utf-8", newline="\n")
 
 
 # ---------------------------------------------------------------------------
@@ -476,12 +534,17 @@ def main():
     if rate_stale(rates, today):
         print(f"::warning::전월세전환율 기준월({rates.get('기준월')})이 {RATE_STALE_MONTHS}개월보다 낡았습니다. "
               f"R-ONE 에서 새 값을 확인해 {RATES_PATH.name} 의 숫자와 기준월을 같이 고치세요.")
+    got = total = None
     if "--match-only" not in sys.argv:
         key = api_key()
-        if key:
-            collect(Client(key), today)
-        else:
-            print("  ! ONBID_KEY 가 없어 전월세 실거래를 받지 않습니다.")
+        if not key:
+            sys.exit("ONBID_KEY 가 없어 전월세 실거래를 받지 못합니다.")
+        got, _, total = collect(Client(key), today)
+    reason = gate(got, total, today)
+    write_status(stamp, got, total, reason)
+    if reason:
+        print(f"::error::전월세 수집 부족 — {reason}. 월세 시세 매칭을 새로 쓰지 않고 지난 결과를 그대로 둡니다.")
+        sys.exit(1)
     df = load_section("residential", stamp)
     out = pd.DataFrame(match_rows(df.to_dict("records"), today, rates, bldg=load_json(bldg_register.CACHE_PATH)))
     if "건축연도" in out:

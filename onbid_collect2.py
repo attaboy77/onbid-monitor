@@ -159,12 +159,15 @@ ANNUAL_OPEX = 1_000_000      # 연간 경비 (재산세·수선충당 등)
 # (2026-10-29~11-05 중 6일). 그래서 같은 페이지를 간격을 늘려 가며 다시 요청한다.
 RETRY_WAITS = (5, 15, 45)      # 재시도 전 대기(초). 실패하면 첫 시도 포함 총 4번 요청한다
 REQUEST_TIMEOUT = (10, 60)     # (연결, 응답) 초
+# Actions 러너(미국)에서 apis.data.go.kr 로 새 연결을 열면 셋 중 하나꼴로 10초 멈췄다가 끊긴다. 간격을 늘려도 같고,
+# 열린 연결을 계속 쓰면 거의 안 끊긴다 (2026-12-22 실측, rent_market.py 머리말). 그래서 연결을 재사용한다.
+SESSION = requests.Session()
 
 
 def get_with_retry(query):
     for attempt, wait in enumerate((*RETRY_WAITS, None), 1):
         try:
-            response = requests.get(ENDPOINT, params=query, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+            response = SESSION.get(ENDPOINT, params=query, headers=HEADERS, timeout=REQUEST_TIMEOUT)
             if response.status_code < 500:
                 return response
             err = requests.HTTPError(f"HTTP {response.status_code}")
