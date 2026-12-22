@@ -108,6 +108,15 @@ jobs:
           ONBID_KEY: ${{ secrets.ONBID_KEY }}
         run: python bldg_register.py
 
+      - name: 2-3) 주택 전월세 실거래 수집·매칭 (rent_market.py)
+        # 28개 지역의 연립다세대·아파트·단독다가구 전월세를 data/rent/{지역코드}/{계약년월}.json 에 쌓는다.
+        # 지난 달은 다시 받지 않고 최근 3개월만 날마다 받는다 (하루 250~400요청, API 한도 하루 10,000).
+        # 물건별 매칭 결과는 data/rent_match_날짜.csv. 아직 사이트·텔레그램에는 쓰지 않는다. 실패해도 사이트는 나간다.
+        continue-on-error: true
+        env:
+          ONBID_KEY: ${{ secrets.ONBID_KEY }}
+        run: python rent_market.py
+
       - name: 3) 수익성/권리분석 컬럼 추가 (onbid_add_metrics.py)
         continue-on-error: true
         run: python onbid_add_metrics.py
