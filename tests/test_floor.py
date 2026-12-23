@@ -45,3 +45,11 @@ if __name__ == "__main__":
         print(f"실패: {text!r} 기대 {want} 실제 {got}")
     print(f"{len(CASES)}개 중 {len(CASES) - len(failed)}개 통과")
     sys.exit(1 if failed else 0)
+
+
+def test_floor_coefficient_is_reb_2026q3():
+    """한국부동산원 2026년 3분기 집합상가 전국 층별효용비율 (2026-12-23 에 추측값에서 바꿈)."""
+    from onbid_collect2 import floor_coefficient
+    assert [floor_coefficient(f, "") for f in (1, 2, 3, 4, 5, 12)] == [1.0, 0.40, 0.33, 0.29, 0.29, 0.29]
+    assert [floor_coefficient(f, "Y") for f in (1, 2, None)] == [0.33] * 3
+    assert floor_coefficient(None, "") is None
