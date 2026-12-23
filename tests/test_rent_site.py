@@ -99,6 +99,8 @@ def test_alert_text():
 
 def test_workflow_ends_red_but_still_deploys():
     text = (pathlib.Path(bs.__file__).parent / ".github/workflows/onbid-daily.yml").read_text(encoding="utf-8")
-    red = text.index("steps.rent.outcome == 'failure'")
+    red = text.index("steps.status.outputs.failed != ''")
+    status = text.index("- name: 수집 상태 기록")
+    assert "RENT_OUTCOME: ${{ steps.rent.outcome }}" in text[status:] and status < text.index("- name: 결과 커밋")
     assert text.index("upload-pages-artifact") < text.index("- name: 실패 알림") < red < text.index("  deploy:")
     assert "needs.collect.outputs.site_ready == 'true'" in text[text.index("  deploy:"):]

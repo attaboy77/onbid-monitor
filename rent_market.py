@@ -121,7 +121,9 @@ SEOUL_NORTH = set("11110 11140 11170 11200 11215 11230 11260 11290 11305 11320 1
 MONTHS = 12
 REFRESH_MONTHS = 3
 PAGE_ROWS = 1000
-TIMEOUT = 40
+TIMEOUT = (10, 40)          # (연결, 응답) 초
+UNREACHABLE_AFTER = 15      # 응답이 하나도 없이 연결 실패만 이만큼 이어지면 사이트가 막힌 것으로 보고 멈춘다.
+                            # 멀쩡한 날에도 새 연결은 셋 중 하나꼴로 끊긴다. 15번 연속은 우연으로 보기 어렵다.
 RETRY_WAITS = (1, 3, 8, 15)  # 재시도 전 대기(초). 첫 시도까지 모두 5번
 GAP = 0.2                   # 요청 사이 간격(초), 스레드마다
 WORKERS = 3
@@ -218,9 +220,13 @@ def compact(kind, items):
     return {dong: sorted(rows, key=lambda r: json.dumps(r, ensure_ascii=False)) for dong, rows in sorted(out.items())}
 
 
+UNREACHABLE = "사이트 연결 불가"
+
+
 class Client:
     def __init__(self, key, budget=CALLS_PER_RUN):
         self.key, self.budget, self.calls, self.retries = key, budget, 0, 0
+        self.refused = 0            # 이어진 연결 실패 수 (응답이 오면 0)
         self.lock, self.local = threading.Lock(), threading.local()
 
     def session(self):
@@ -233,17 +239,24 @@ class Client:
                   "numOfRows": PAGE_ROWS, "pageNo": page}
         for wait in (*RETRY_WAITS, None):
             with self.lock:
+                if self.refused >= UNREACHABLE_AFTER:
+                    raise ApiError(UNREACHABLE)
                 if self.calls >= self.budget:
                     raise ApiError("이번 실행 요청 한도")
                 self.calls += 1
             time.sleep(GAP)
             try:
                 r = self.session().get(ENDPOINT.format(kind), params=params, timeout=TIMEOUT)
+                with self.lock:
+                    self.refused = 0
                 if r.status_code != 200:
                     raise ApiError(f"HTTP {r.status_code}")
                 data = r.json()["response"]
                 break
             except (requests.RequestException, ValueError, KeyError, TypeError, ApiError) as exc:
+                if isinstance(exc, requests.ConnectionError):
+                    with self.lock:
+                        self.refused += 1
                 if wait is None:
                     raise ApiError(mask_key(f"{type(exc).__name__} {exc}")[:200]) from None
                 with self.lock:
@@ -333,11 +346,14 @@ def collect(client, today):
                     print(f"    {done}개째 · 받음 {got} · 요청 {client.calls}번 · {time.monotonic() - started:.0f}초", flush=True)
                 if entry is None:
                     failed.append((code, ym))
-                    if error != "시간 초과":
+                    if error not in ("시간 초과", UNREACHABLE):
                         print(f"    ! {code} {ym}: {error}", flush=True)
                     continue
                 got += store(code, ym, entry, index, today)
         pending = failed
+        if getattr(client, "refused", 0) >= UNREACHABLE_AFTER:
+            print(f"    ! 연결 실패가 {UNREACHABLE_AFTER}번 이어져 남은 수집을 멈춥니다.", flush=True)
+            break
         if not pending or late():
             break
     keep = set(window)

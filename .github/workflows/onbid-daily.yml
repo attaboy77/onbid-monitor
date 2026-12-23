@@ -1,26 +1,33 @@
 name: 경매·공매 상가·주택 일일 수집
+run-name: 경매·공매 상가·주택 일일 수집${{ inputs.attempt && inputs.attempt != '0' && format(' (자동 재시도 {0}/2)', inputs.attempt) || '' }}
 
 on:
   schedule:
     # 매일 07:37 KST = 전날 22:37 UTC (KST = UTC+9). 날짜는 UTC 기준이 아니라 kst.py 가 정한다. 정각은 Actions 대기열이 몰려 지연되므로 피함
     - cron: "37 22 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: 자동 재시도 번호 (직접 돌릴 때는 0 그대로)
+        default: "0"
+        type: string
 
 permissions:
   contents: write
   pages: write
   id-token: write
 
-concurrency:
-  group: onbid-daily
-  cancel-in-progress: false
-
 jobs:
   collect:
+    # 워크플로 전체가 아니라 이 작업에만 건다. retry 작업이 30분 기다리는 동안 다른 실행을 막지 않게 하기 위해서다.
+    concurrency:
+      group: onbid-daily
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
       site_ready: ${{ steps.upload.outcome == 'success' }}
+      retry: ${{ steps.status.outputs.retry }}
     steps:
       - name: 저장소 체크아웃
         uses: actions/checkout@v7
@@ -59,6 +66,7 @@ jobs:
       - name: 1) 물건 수집 (onbid_collect2.py)
         # 재시도 후에도 일부 지역을 못 받으면 아무것도 저장하지 않고 실패로 끝난다.
         # 그래도 경매 수집·웹페이지는 나가야 하므로 계속 진행하고, 텔레그램이 '공매 수집 파일 없음'을 경고한다.
+        id: onbid
         continue-on-error: true
         env:
           ONBID_KEY: ${{ secrets.ONBID_KEY }}
@@ -97,7 +105,8 @@ jobs:
       - name: 1-4) 법원경매 매각결과 수집 (court_sales.py)
         # 최근 7일 매각된 물건의 (최저가, 낙찰가, 유찰횟수, 용도·지역 코드)를 data/court_sales_cache.json 에 쌓는다.
         # 가정낙찰가 상한(MIN_PRICE_CAP)을 실측으로 정하기 위한 자료. 숫자·코드만 담는다 (하루 10~20요청).
-        # 실패해도 다른 단계에는 영향이 없다.
+        # 실패해도 다른 단계에는 영향이 없다. 바로 앞에서 같은 사이트 수집이 실패했으면 건너뛴다 (다음 실행이 7일치를 다시 본다).
+        if: steps.court_collect.outcome != 'failure'
         continue-on-error: true
         run: python court_sales.py
 
@@ -160,6 +169,22 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python onbid_telegram.py
+
+      - name: 수집 상태 기록·정상화 알림 (run_status.py)
+        # 셋 중 무엇이 실패했는지 data/run_status.json 에 남긴다 (아래 커밋에 들어간다). 지난번에 실패했던 것이
+        # 복구됐으면 텔레그램으로 "정상화" 를 보낸다. retry 출력은 아래 retry 작업이 쓴다.
+        # 이 스크립트가 죽더라도 데이터 커밋과 사이트는 나가야 하므로 continue-on-error 를 건다.
+        id: status
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          ONBID_OUTCOME: ${{ steps.onbid.outcome }}
+          COURT_OUTCOME: ${{ steps.court_collect.outcome }}
+          RENT_OUTCOME: ${{ steps.rent.outcome }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python run_status.py
 
       - name: 사진 캐시 정리 (photos.py)
         # 오늘 목록에 있는 사건의 사용일을 갱신하고 60일 넘게 안 나온 사건을 지운다. 통계를 로그에 남긴다.
@@ -234,11 +259,13 @@ jobs:
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "text=🚨 경매·공매 일일 수집 워크플로가 실패했습니다. 데이터·웹페이지가 갱신되지 않았을 수 있습니다. ${RUN_URL}" || true
 
-      - name: 전월세 수집이 실패했으면 실행을 실패로 끝낸다
+      - name: 수집이 하나라도 실패했으면 실행을 실패로 끝낸다
         # 커밋·산출물 업로드가 끝난 뒤라 사이트 배포(deploy)는 그대로 나간다. '실패 알림' 뒤에 둬서 알림이 두 번 가지 않게 한다.
-        if: ${{ !cancelled() && steps.rent.outcome == 'failure' }}
+        if: ${{ !cancelled() && steps.status.outputs.failed != '' }}
+        env:
+          FAILED: ${{ steps.status.outputs.failed }}
         run: |
-          echo "::error::전월세 실거래 수집이 실패해 월세 시세를 새로 쓰지 못했습니다. '2-3)' 단계 로그를 보세요."
+          echo "::error::수집 실패: ${FAILED}. '수집 상태 기록' 단계와 각 수집 단계 로그를 보세요."
           exit 1
 
   deploy:
@@ -247,6 +274,9 @@ jobs:
     needs: collect
     if: ${{ !cancelled() && needs.collect.outputs.site_ready == 'true' }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: onbid-pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -254,3 +284,39 @@ jobs:
       - name: GitHub Pages 배포
         id: deployment
         uses: actions/deploy-pages@v5
+
+  retry:
+    # 수집이 실패하면 30분 뒤 '새 실행' 을 띄운다. 러너마다 한국 사이트로 연결이 되고 안 되고가 갈려서
+    # (2026-12-20·21·23) 같은 러너에서 기다렸다 다시 하는 것으로는 부족하다. 예약(cron)은 몇 시간씩 늦어 쓰지 않는다.
+    # 실행 하나에서 이어지는 재시도는 최대 2번 (attempt 0 → 1 → 2).
+    # retry 출력이 비어 있는데 collect 가 실패했으면 상태 기록 전에 죽은 것(설치 실패 등)이라 역시 다시 돌린다.
+    needs: collect
+    if: >-
+      ${{ !cancelled() && fromJSON(inputs.attempt || '0') < 2 &&
+      (needs.collect.outputs.retry == 'true' || (needs.collect.outputs.retry == '' && needs.collect.result == 'failure')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: 30분 기다린다
+        run: sleep 1800
+
+      - name: 최신 상태 받기
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+
+      - name: 아직 실패 상태면 새 실행을 띄운다
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt || '0' }}
+        run: |
+          if [ "$(python3 run_status.py --still-failing)" = "no" ]; then
+            echo "그 사이 다른 실행이 다 받았습니다. 재시도하지 않습니다."
+            exit 0
+          fi
+          NEXT=$((ATTEMPT + 1))
+          gh workflow run onbid-daily.yml --ref "$GITHUB_REF_NAME" -f attempt="$NEXT"
+          echo "재시도 ${NEXT}/2 를 띄웠습니다."
