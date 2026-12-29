@@ -18,6 +18,7 @@
       '경고' 중 INHERIT_RISK_WORDS 에 해당하는 단어가 있으면 제외한다.
     - 경매 권리확인이 미검증(명세서 작성 전, 현황조사서만 봄)·미조회(명세서 작성 전이거나 아직 조회 안 함)인 물건은
       TOP 에 넣되 그 라벨을 붙인다.
+    - 물건명을 누르면 웹페이지의 물건별 상세 페이지(build_site.py 가 만드는 items/*.html)로 간다.
     - 신규 물건은 🆕, 유찰 3회 이상은 ⚠ 로 표시한다.
     - 계산 보류(면적확인·층 정보 없음 등, hold_reasons)는 TOP 에서 빼고 건수만 적는다.
       웹페이지는 목록 맨 아래 '계산 보류' 구역에 사유와 함께 보인다.
@@ -37,6 +38,7 @@
     python onbid_telegram.py --dry-run               보내지 않고 메시지만 출력
 """
 
+import hashlib
 import html
 import os
 import re
@@ -92,6 +94,9 @@ KAKAO_MAP_SEARCH_URL = "https://map.kakao.com/link/search/"
 ADDR_NO_RE = re.compile(r"산?\d+(-\d+)?")
 # 그 바로 앞 토큰이 법정동·리(…동, …가, …리) 또는 도로명(…로, …길)이어야 주소로 본다.
 ADDR_PREV_RE = re.compile(r"(동|가|리|로|길)$")
+
+# 웹페이지(GitHub Pages)의 물건별 상세 페이지. 파일 이름은 page_id 가 정한다.
+DETAIL_PAGE_URL = "https://attaboy77.github.io/onbid-monitor/items/"
 
 STAMP_RE = re.compile(r"(?:onbid|court)_(?:commercial|residential)_(\d{4}-\d{2}-\d{2})\.csv")
 
@@ -297,6 +302,25 @@ def item_link(row):
     return COURT_CASE_SEARCH_URL if is_court(row) else ""
 
 
+def page_id(row, used):
+    """상세 페이지 파일 이름. 같은 물건은 날이 바뀌어도 같은 이름이 되도록 출처+물건관리번호로 만든다.
+
+    경매 물건관리번호('서울중앙지방법원 2025타경103509-1')는 한글이 섞여 해시를 쓴다.
+    """
+    key = f"{row['출처']}|{row.get('물건관리번호') or row.get('물건명')}"
+    base = ("court-" if is_court(row) else "onbid-") + hashlib.sha1(key.encode()).hexdigest()[:12]
+    pid, n = base, 2
+    while pid in used:      # 같은 날 같은 번호가 두 번 나오는 경우 (회차 중복 등)
+        pid, n = f"{base}-{n}", n + 1
+    used.add(pid)
+    return pid
+
+
+def detail_page_link(row):
+    """텔레그램 물건명에 걸 주소: 웹페이지의 물건별 상세 페이지. build_message 가 매긴 _page 를 쓴다."""
+    return f"{DETAIL_PAGE_URL}{row['_page']}.html"
+
+
 def map_address(row):
     """물건명 앞부분에서 지도 검색용 주소를 뽑는다. 못 뽑으면 빈 문자열.
 
@@ -435,9 +459,7 @@ def format_item(rank, row, rank_label, rank_col):
     new = " 🆕" if str(row.get("신규") or "") == "Y" else ""
     name = html.escape(short_name(row))
 
-    link = item_link(row)
-    if link:
-        name = f'<a href="{html.escape(link, quote=True)}">{name}</a>'
+    name = f'<a href="{html.escape(detail_page_link(row), quote=True)}">{name}</a>'
     first = f"{rank}. [{source}] {name}{new}"
     kakao = map_link(row)
     if kakao:
@@ -514,10 +536,14 @@ def build_message(stamp, expected=None):
         parts.append("\n⚠️ <b>수집 이상</b> — GitHub Actions 로그를 확인하세요")
         parts.extend(f"• {html.escape(msg)}" for msg in issues)
 
+    used = set()        # 상가·주택이 같이 쓴다
     for slug, title, rank_col, rank_label in SECTIONS:
         df = load_section(slug, stamp)
         if df.empty:
             continue
+        # 상세 페이지 id 는 TOP 을 고르기 전에 전체 행에 매긴다. 번호가 겹치면 나온 순서대로 '-2' 가 붙으므로
+        # build_site.build_data 와 같은 순서(상가 → 주택, load_section 의 행 순서)여야 같은 페이지를 가리킨다.
+        df["_page"] = [page_id(row, used) for _, row in df.iterrows()]
 
         counts = df["출처"].value_counts()
         new_n = int((df.get("신규", pd.Series(dtype=str)).fillna("") == "Y").sum())

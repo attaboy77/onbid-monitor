@@ -76,6 +76,7 @@ from onbid_telegram import (
     map_address,
     map_link,
     load_section,
+    page_id,
     read_csv,
     is_unverified,
     risk_parts,
@@ -338,20 +339,6 @@ def appr_ratio_text(row):
         return "모름"          # 목록 칸 폭을 줄이려고 짧게. 상세페이지는 '보증금 모름' 으로 쓴다
     r = appr_ratio(row)
     return "-" if r is None else f"{r:.2f}배"
-
-
-def page_id(row, used):
-    """상세 페이지 파일 이름. 같은 물건은 날이 바뀌어도 같은 이름이 되도록 출처+물건관리번호로 만든다.
-
-    경매 물건관리번호('서울중앙지방법원 2025타경103509-1')는 한글이 섞여 해시를 쓴다.
-    """
-    key = f"{row['출처']}|{row.get('물건관리번호') or row.get('물건명')}"
-    base = ("court-" if is_court(row) else "onbid-") + hashlib.sha1(key.encode()).hexdigest()[:12]
-    pid, n = base, 2
-    while pid in used:      # 같은 날 같은 번호가 두 번 나오는 경우 (회차 중복 등)
-        pid, n = f"{base}-{n}", n + 1
-    used.add(pid)
-    return pid
 
 
 _PHOTO_CACHE = {"codes": None, "sets": {}}
