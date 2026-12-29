@@ -1,7 +1,6 @@
-"""상세 페이지 외부 링크(build_site.detail_links): 네이버부동산 주소 검색, 정부24 설명."""
+"""상세 페이지 외부 링크(build_site.detail_links): 네이버부동산 메인 + 지역명 복사, 정부24 설명."""
 import sys
 from pathlib import Path
-from urllib.parse import quote
 
 import pytest
 
@@ -17,16 +16,13 @@ def link(name, row=ROW):
     return next(x for x in build_site.detail_links(row) if x[0].startswith(name))
 
 
-def test_naver_searches_lot_address():
-    _, url, note, copy = link("네이버부동산")
-    assert url == "https://m.land.naver.com/search/result/" + quote(ADDR)
-    assert (note, copy) == ("주소 검색 결과로 이동", "금천구 시흥동")
-
-
-def test_naver_falls_back_to_main_without_address():
-    _, url, note, copy = link("네이버부동산", {**ROW, "물건명": "주소 없는 물건"})
-    assert url == build_site.NAVER_LAND_MAIN
-    assert "메인에서" in note and copy == "금천구 시흥동"
+@pytest.mark.parametrize("name", [ROW["물건명"], "주소 없는 물건"])
+def test_naver_goes_to_main_and_copies_region(name):
+    # search/result/검색어 는 지번·시구동·동 모두 '검색 결과 없음' 이었다. 검색 주소로 되돌리지 말 것
+    _, url, note, copy = link("네이버부동산", {**ROW, "물건명": name})
+    assert url == build_site.NAVER_LAND_MAIN == "https://new.land.naver.com/"
+    assert note == "바로 가는 주소가 없습니다. 지역명이 복사되니 검색창에 붙여 넣으세요."
+    assert copy == "금천구 시흥동"
 
 
 @pytest.mark.parametrize("found, in_page", [

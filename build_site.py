@@ -460,14 +460,14 @@ BID_FORMULA = (f"최저가×{MIN_PRICE_MARKUP:g} 와 감정가×{ASSUMED_WIN_RAT
 #   - 토지이음: 토지이용계획 열람 화면(luLandDet.jsp)에 pnu 를 붙여 보내면 조회 결과가 바로 뜬다
 #     (2026-12-13 브라우저로 확인). 온비드 PNU 는 필지구분을 바꿔야 한다 (eum_pnu 참고).
 #     PNU 가 없으면 열람 첫 화면으로 보내고, 같은 화면의 주소 검색창에 붙여 넣게 한다.
-#   - 네이버부동산: m.land.naver.com/search/result/검색어 에 지번주소(map_address)를 붙여 검색 결과로 보낸다.
-#     검색이 안 맞을 때 붙여 넣도록 지역명 복사 칸도 둔다. 주소를 못 뽑으면 메인으로 보내고 지역명을 복사하게 한다.
+#   - 네이버부동산: 메인으로 보내고 지역명을 복사하게 한다. 검색어를 받는 주소가 없다.
+#     m.land.naver.com/search/result/검색어 는 실패한 방식이니 다시 시도하지 말 것. 지번·시구동·동 이름
+#     모두 "검색 결과 없음" 이 나왔다 (2026-12-29 배포 후 사용자가 눌러 확인).
 #   - 건축물대장(정부24)·등기부등본(인터넷등기소): 로그인·주소 검색을 거쳐야 해서 파라미터로 넘길 수 없다.
 #     서비스 화면으로 보내고 주소를 복사하게 한다.
 KAKAO_SEARCH = "https://map.kakao.com/link/search/"
 EUM_LAND_URL = "https://www.eum.go.kr/web/ar/lu/luLandDet.jsp?mode=search&isNoScr=script&pnu="
 EUM_MAIN = "https://www.eum.go.kr/web/ar/lu/luLandDet.jsp"
-NAVER_LAND_SEARCH = "https://m.land.naver.com/search/result/"
 NAVER_LAND_MAIN = "https://new.land.naver.com/"
 GOV24_BLDG_URL = "https://www.gov.kr/mw/AA020InfoCappView.do?HighCtgCD=A01010001&CappBizCD=15000000098"
 IROS_URL = "https://www.iros.go.kr/"
@@ -1060,14 +1060,9 @@ def detail_links(row):
     """우측 외부 링크: [(이름, 주소, 설명, 복사할 문자열)]."""
     court = is_court(row)
     full = text(row.get("물건명"))
-    lot = map_address(row)                   # 지번·도로명 주소. 못 뽑으면 빈 문자열
-    addr = lot or full
+    addr = map_address(row) or full          # 지번·도로명 주소. 못 뽑으면 물건명 전체
     region = " ".join(text(row.get(c)) for c in ("시군구", "읍면동") if text(row.get(c)))
     pnu = eum_pnu(row)
-    if lot:
-        naver = ("네이버부동산", NAVER_LAND_SEARCH + quote(lot), "주소 검색 결과로 이동", region or addr)
-    else:
-        naver = ("네이버부동산", NAVER_LAND_MAIN, "검색 파라미터 미지원 → 메인에서 지역명을 붙여 넣으세요.", region or addr)
     # 건축물대장 칸이 없거나, 칸은 있어도 건물을 못 찾았다는 안내뿐이면 정부24 에서 직접 찾게 한다.
     bldg = bldg_register.lookup(CACHES["bldg"], row)
     if bldg is not None and bldg["entry"].get("titles"):
@@ -1079,7 +1074,8 @@ def detail_links(row):
         ("카카오맵", KAKAO_SEARCH + quote(addr), "주소 검색 결과로 이동", ""),
         ("로드뷰", KAKAO_SEARCH + quote(addr),
          "주소 검색 지도로 갑니다. 지도의 주소 말풍선에서 가운데 로드뷰 아이콘을 누르면 그 자리 로드뷰가 열립니다.", ""),
-        naver,
+        ("네이버부동산", NAVER_LAND_MAIN,
+         "바로 가는 주소가 없습니다. 지역명이 복사되니 검색창에 붙여 넣으세요.", region or addr),
     ]
     if len(pnu) == 19:
         links.append(("토지이용계획 (토지이음)", EUM_LAND_URL + pnu,
