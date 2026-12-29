@@ -1,0 +1,143 @@
+"""공매 목록이 0건일 때: 필터 결과인지 API 이상인지 가른다 (onbid_collect2 → onbid_telegram).
+
+2026-12-24 부터 공매 주택이 날마다 0건이었는데, API 는 정상(총 1,107건)이고 조건에 맞는 물건이 없었을 뿐인데도
+텔레그램이 '수집 이상 — 온비드 API 가 빈 결과를 돌려줌' 이라고 알렸다. 자료는 모두 지어낸 것이다.
+"""
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import kst  # noqa: E402
+import onbid_collect2 as oc  # noqa: E402
+import onbid_telegram as tg  # noqa: E402
+
+DAY = "2026-12-30"
+SEOUL = "서울특별시"
+NOTE = "공매 주택: 조건에 맞는 물건 없음"
+
+
+def item(no, mcls="10200", scls="10205", appraisal=90_000_000, sqms=50.0, **extra):
+    blank = {c: "" for c in oc.RENAMES}      # 실제 응답에 있는 나머지 칸
+    return {**blank, "cltrMngNo": f"2026-{no:05d}-001", "onbidCltrNm": f"비밀동 {no} 제2층 제201호", "cltrUsgMclsCtgrId": mcls,
+            "cltrUsgSclsCtgrId": scls, "apslEvlAmt": appraisal, "bldSqms": sqms, "landSqms": 10, "usbdNft": 0,
+            "alcYn": "N", "dspsMthodNm": "매각", "cltrBidBgngDt": "202701041400", "lctnSggnm": "금천구", **extra}
+
+
+SHOP = item(1, mcls="10300", scls="10301", appraisal=300_000_000)
+# 주택은 셋 다 걸린다: 9평, 면적 없음, 감정가 초과. 도시형생활주택(10208)은 용도에서 빠진다
+FILTERED = [item(2, sqms=30.0), item(3, sqms=None), item(4, appraisal=200_000_000), item(5, scls="10208")]
+
+
+class Api:
+    """지역마다 정해 둔 응답을 주는 가짜 온비드. 값: 물건 목록 / 예외 / payload(dict) / (물건 목록, 총건수)."""
+
+    def __init__(self, **by_region):
+        self.by_region = {"서울": [SHOP, *FILTERED], "덕양구": [SHOP], "일산동구": [SHOP], "일산서구": [SHOP], **by_region}
+
+    def __call__(self, query):
+        name = "서울" if query["lctnSdnm"] == SEOUL else query["lctnSggnm"].split()[-1]
+        answer = self.by_region[name]
+        if isinstance(answer, Exception):
+            raise answer
+        if not isinstance(answer, dict):
+            items, total = answer if isinstance(answer, tuple) else (answer, len(answer))
+            answer = {"header": {"resultCode": "00"},
+                      "body": {"items": {"item": items if query["pageNo"] == 1 else []}, "totalCount": total}}
+        response = requests.Response()
+        response.status_code, response.url = 200, "https://example.invalid/"
+        response._content = json.dumps(answer).encode()
+        return response
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    """run(api) → 텔레그램 메시지. 경매는 두 구분 모두 물건이 있는 날이다."""
+    monkeypatch.setattr(kst, "today", lambda: DAY)
+    monkeypatch.setattr(oc, "SERVICE_KEY", "k" * 10)
+    monkeypatch.setattr(oc.time, "sleep", lambda s: None)
+    for module in (oc, tg):
+        monkeypatch.setattr(module, "OUT_DIR", tmp_path)
+    for slug in ("commercial", "residential"):
+        pd.DataFrame([{
+            "물건명": "서울특별시 금천구 시흥동 1", "시군구": "금천구", "읍면동": "시흥동", "법원": "가나지원",
+            "사건번호": "2026타경1", "물건번호": 1, "물건관리번호": "가나지원 2026타경1-1", "감정가": 1e8, "최저매각가": 5e7,
+            "유찰횟수": 1, "평수": 10.0, "층": 1, "필요월세": 5e5, "평당필요월세": 5e4, "1층환산 평당필요월세": 5e4,
+            "인수위험": "", "경고": "", "권리확인": "명세서",
+        }]).to_csv(tmp_path / f"court_{slug}_{DAY}.csv", index=False, encoding="utf-8-sig")
+
+    def go(api):
+        monkeypatch.setattr(oc, "get_with_retry", api)
+        try:
+            oc.main()
+        except SystemExit as exc:
+            assert exc.code == 1
+        # 상세조회 단계 흉내: 목록에 물건이 있으면 상세 파일이 생긴다
+        listing = tmp_path / f"onbid_commercial_{DAY}.csv"
+        if tg.csv_rows(listing):
+            (tmp_path / f"onbid_commercial_detail_{DAY}.csv").write_bytes(listing.read_bytes())
+        return tg.build_message(DAY, DAY)
+    return go
+
+
+def test_filter_only_zero_is_a_note_not_a_warning(run, capsys):
+    text = run(Api())
+    assert "수집 이상" not in text and "빈 결과" not in text
+    assert text.split("\n").count(NOTE) == 1 and text.count("조건에 맞는 물건 없음") == 1     # 상가는 물건이 있다
+    log = capsys.readouterr().out
+    house = log[log.index("[주택]"):]
+    assert "주택 용도만: 5 → 3 (대분류 일치 4, 그중 대상 아닌 소분류 1)" in house
+    assert "감정가 0~100,000,000원: 3 → 2 (감정가 빈 물건 0)" in house
+    assert "평수 10.0평 이상: 2 → 0 (제외: 면적 빈 물건 1, 10.0평 미만 1)" in house
+    assert "비밀동" not in house                      # 건수만 남기고 물건 내용은 찍지 않는다
+
+
+ERROR = {"header": {"resultCode": "22", "resultMsg": "LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}
+NODATA = {"header": {"resultCode": "03", "resultMsg": "NODATA_ERROR"}}
+
+
+@pytest.mark.parametrize("api, why", [
+    (Api(일산서구=ERROR), "경기도 고양시 일산서구 응답 오류"),
+    (Api(일산서구=NODATA), "경기도 고양시 일산서구 총건수 0건"),
+    (Api(일산서구=[]), "경기도 고양시 일산서구 총건수 0건"),
+    (Api(서울=([SHOP, *FILTERED], 900)), "서울특별시 900건 중 5건만 받음"),
+], ids=["오류 코드", "자료 없음", "총건수 0", "페이지가 끊김"])
+def test_api_problem_stays_a_warning(run, api, why):
+    text = run(api)
+    assert "<b>수집 이상</b>" in text and f"• 공매 주택: 0건 (온비드 API 이상: {why})" in text
+    assert NOTE not in text
+
+
+def test_timeout_writes_nothing_and_warns(run, tmp_path):
+    text = run(Api(서울=requests.ConnectTimeout("막힘")))
+    assert not (tmp_path / f"onbid_residential_{DAY}.csv").exists()
+    assert "• 공매 주택: 수집 파일 없음 (온비드 수집 실패)" in text and NOTE not in text
+
+
+def test_timeout_after_a_good_run_same_day_warns(run):
+    """앞 실행이 남긴 0건 CSV 와 '정상' 기록을 보고 이상이 없다고 하면 안 된다."""
+    assert NOTE in run(Api())
+    text = run(Api(덕양구=requests.ConnectTimeout("막힘")))
+    assert "0건 (온비드 API 이상: 경기도 고양시 덕양구 요청 실패)" in text and NOTE not in text
+
+
+@pytest.mark.parametrize("content", [None, "깨진 파일", '{"날짜": "2026-12-29", "이상": []}'],
+                         ids=["기록 없음", "못 읽음", "어제 기록"])
+def test_without_todays_record_it_warns(run, tmp_path, content):
+    run(Api())
+    path = tmp_path / "onbid_status.json"
+    path.unlink() if content is None else path.write_text(content, encoding="utf-8")
+    text = tg.build_message(DAY, DAY)
+    assert "• 공매 주택: 0건 (온비드 API 응답 기록이 없어 원인을 알 수 없음)" in text and NOTE not in text
+
+
+def test_status_has_counts_only(run, tmp_path):
+    run(Api())
+    raw = (tmp_path / "onbid_status.json").read_text(encoding="utf-8")
+    status = json.loads(raw)
+    assert status["지역"][SEOUL] == {"총건수": 5, "받음": 5} and len(status["지역"]) == len(oc.TARGETS)
+    assert (status["날짜"], status["이상"]) == (DAY, []) and "비밀동" not in raw

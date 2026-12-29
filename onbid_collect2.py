@@ -26,6 +26,8 @@ API는 용도를 요청 조건으로 받지 못하므로 한 번에 받아서 CA
     data/onbid_residential_YYYY-MM-DD.csv   주택
     data/onbid_commercial_first_seen.json   상가 물건별 최초발견일 (신규 판정, update_first_seen 참고)
     data/onbid_residential_first_seen.json  주택 물건별 최초발견일
+    data/onbid_status.json                  API 응답 상태 (지역별 총건수·받은 건수·이상). 텔레그램이 '0건' 이
+                                            API 이상인지 필터 결과인지 가르는 데 쓴다. 물건 내용은 없다
 """
 
 import json
@@ -186,6 +188,7 @@ def get_with_retry(query):
 
 
 def fetch_page(params, page, rows=None):
+    """(물건 목록, 총건수). 자료가 없다는 정상 응답은 ([], 0), 응답을 알아볼 수 없거나 오류 코드면 ([], None)."""
     rows = rows or PAGE_ROWS
     query = {
         "serviceKey": SERVICE_KEY,
@@ -213,7 +216,7 @@ def fetch_page(params, page, rows=None):
     except ValueError:
         print("    ! JSON이 아닌 응답을 받았습니다. 앞부분을 표시합니다:")
         print("      " + response.text[:400].replace("\n", " "))
-        return [], 0
+        return [], None
 
     header = payload.get("header") or {}
     code = header.get("resultCode")
@@ -227,7 +230,7 @@ def fetch_page(params, page, rows=None):
         else:
             print("    ! 예상과 다른 응답입니다. 앞부분을 표시합니다:")
             print("      " + json.dumps(payload, ensure_ascii=False)[:400])
-        return [], 0
+        return [], None
 
     body = payload.get("body", {})
     items = (body.get("items") or {}).get("item") or []
@@ -236,16 +239,21 @@ def fetch_page(params, page, rows=None):
     return items, int(body.get("totalCount", 0))
 
 
-def collect_region(params):
+def collect_region(params, record):
+    """한 지역의 전체 페이지. record(dict)에 총건수·받음(건수)·오류(응답 오류로 멈췄는지)를 적는다."""
+    record.update({"총건수": 0, "받음": 0, "오류": False})
     label = " ".join(params.values())
     print(f"\n[{label}]")
 
     rows, page = [], 1
     while True:
         items, total = fetch_page(params, page)
+        record["오류"] = total is None
+        record["총건수"] = total or record["총건수"]
         if not items:
             break
         rows.extend(items)
+        record["받음"] = len(rows)
         print(f"  {len(rows)} / {total}")
         if len(rows) >= total:
             break
@@ -253,6 +261,25 @@ def collect_region(params):
         time.sleep(0.3)      # 서버 배려
 
     return rows
+
+
+def write_status(regions, problems):
+    """data/onbid_status.json: 오늘 API 가 정상으로 응답했는지. problems 가 비어 있으면 정상이다."""
+    status = {"날짜": kst.today(),
+              "지역": {label: {"총건수": r["총건수"], "받음": r["받음"]} for label, r in regions.items()},
+              "이상": problems}
+    (OUT_DIR / "onbid_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def region_problem(record):
+    """한 지역의 응답에 이상이 있으면 짧은 설명, 없으면 ''."""
+    if record["오류"]:
+        return "응답 오류"
+    if not record["총건수"]:
+        return "총건수 0건"
+    if record["받음"] < record["총건수"]:
+        return f"{record['총건수']}건 중 {record['받음']}건만 받음"
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -417,25 +444,30 @@ def build_dataframe(df, category):
     label = category["구분"]
     print(f"\n[{label}]")
 
+    # 괄호 안은 왜 빠졌는지 보기 위한 건수다. 0건이 필터 때문인지 빈 값 때문인지 로그로 가른다.
     before = len(df)
     df = df[df["cltrUsgMclsCtgrId"].astype(str) == category["mcls"]]
+    note = ""
     if category["scls"]:
+        same_class = len(df)
         df = df[df["cltrUsgSclsCtgrId"].astype(str).isin(category["scls"])]
-    print(f"  {label} 용도만: {before} → {len(df)}")
+        note = f" (대분류 일치 {same_class}, 그중 대상 아닌 소분류 {same_class - len(df)})"
+    print(f"  {label} 용도만: {before} → {len(df)}{note}")
 
     lo, hi = category["min_appraisal"], category["max_appraisal"]
-    before = len(df)
+    before, blank = len(df), int(df["apslEvlAmt"].isna().sum())
     df = df[df["apslEvlAmt"].fillna(0).between(lo, hi)]
-    print(f"  감정가 {lo:,}~{hi:,}원: {before} → {len(df)}")
+    print(f"  감정가 {lo:,}~{hi:,}원: {before} → {len(df)} (감정가 빈 물건 {blank})")
 
     if df.empty:
         return df
 
     df = df.assign(구분=label, 평수=(df["bldSqms"] / 3.3058).round(1))
 
-    before = len(df)
+    before, blank = len(df), int(df["평수"].isna().sum())
     df = df[df["평수"].fillna(0) >= MIN_PY].copy()
-    print(f"  평수 {MIN_PY}평 이상: {before} → {len(df)}")
+    print(f"  평수 {MIN_PY}평 이상: {before} → {len(df)} "
+          f"(제외: 면적 빈 물건 {blank}, {MIN_PY}평 미만 {before - len(df) - blank})")
 
     if df.empty:
         return df
@@ -596,14 +628,23 @@ def main():
         )
     print(f"인증키 길이: {len(SERVICE_KEY)}자 (끝 4자리: ...{SERVICE_KEY[-4:]})")
 
+    # 도중에 죽어도 같은 날 앞 실행의 '정상' 기록이 남지 않게 먼저 덮어 둔다.
+    regions, problems = {}, []
+    write_status(regions, ["수집이 끝나지 않음"])
 
     raw, failed = [], []
     for target in TARGETS:
+        label = " ".join(target.values())
+        record = {}
         try:
-            raw.extend(collect_region(target))
+            raw.extend(collect_region(target, record))
+            regions[label] = record
+            if problem := region_problem(record):
+                problems.append(f"{label} {problem}")
         except requests.RequestException as exc:
             print(f"  ! 요청 실패: {exc}")
-            failed.append(" ".join(target.values()))
+            failed.append(label)
+            problems.append(f"{label} 요청 실패")
             # 한 지역이라도 빠지면 아래에서 아무것도 저장하지 않는다. 남은 지역을 받아도 버리므로 바로 멈추고
             # 새 실행의 재시도에 맡긴다 (2026-12-23: 연결이 막힌 채 네 지역을 다 돌며 7분을 썼다).
             print("  남은 지역은 시도하지 않습니다.")
@@ -614,11 +655,13 @@ def main():
     # 저장하지 않고 종료 코드 1 로 끝낸다. 워크플로는 이 단계가 실패해도 계속 진행하고, 그날 파일이
     # 없으니 텔레그램에 '공매 수집 파일 없음' 경고가 붙고 웹페이지는 직전 날짜를 보여 준다.
     if failed or not raw:
+        write_status(regions, problems)
         print(f"\n::error::온비드 수집 불완전 — 실패 지역: {', '.join(failed) or '없음'}, 수집 {len(raw)}건. 저장하지 않습니다.")
         sys.exit(1)
 
     print(f"\n총 {len(raw)}건 수집. 필터를 적용합니다.")
     save_categories(raw)
+    write_status(regions, problems)
 
 
 def save_categories(raw):

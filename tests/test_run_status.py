@@ -157,14 +157,15 @@ def test_rent_answer_resets_the_count(monkeypatch):
     assert client.refused == 0 and client.calls == 80
 
 
-def test_onbid_stops_after_first_failed_region(monkeypatch):
+def test_onbid_stops_after_first_failed_region(tmp_path, monkeypatch):
     asked = []
 
-    def boom(target):
+    def boom(target, record):
         asked.append(target)
         raise requests.ConnectTimeout("막힘")
 
     monkeypatch.setattr(onbid_collect2, "SERVICE_KEY", "k" * 10)
+    monkeypatch.setattr(onbid_collect2, "OUT_DIR", tmp_path)
     monkeypatch.setattr(onbid_collect2, "collect_region", boom)
     with pytest.raises(SystemExit) as e:
         onbid_collect2.main()

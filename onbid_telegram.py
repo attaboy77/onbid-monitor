@@ -40,6 +40,7 @@
 
 import hashlib
 import html
+import json
 import os
 import re
 import sys
@@ -501,6 +502,28 @@ def csv_rows(path):
         return 0
 
 
+def onbid_empty_reason(stamp):
+    """공매 목록이 0건일 때 의심할 까닭. API 가 정상으로 응답했고 필터 결과만 0건이면 ''.
+
+    onbid_collect2.py 가 남긴 data/onbid_status.json 으로 가른다. 그날 기록이 없으면 정상이라고 보지 않는다.
+    """
+    try:
+        status = json.loads((OUT_DIR / "onbid_status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        status = {}
+    if status.get("날짜") != stamp or "이상" not in status:
+        return "온비드 API 응답 기록이 없어 원인을 알 수 없음"
+    if status["이상"]:
+        return "온비드 API 이상: " + ", ".join(status["이상"])
+    return ""
+
+
+def empty_notes(stamp):
+    """API 는 정상인데 조건을 통과한 공매 물건이 없는 구분. 이상이 아니므로 경고와 따로 한 줄씩 적는다."""
+    return [f"공매 {title.split(' ', 1)[-1]}: 조건에 맞는 물건 없음" for slug, title, _, _ in SECTIONS
+            if csv_rows(OUT_DIR / f"onbid_{slug}_{stamp}.csv") == 0 and not onbid_empty_reason(stamp)]
+
+
 def collection_issues(stamp):
     """그날 수집이 비었거나 빠진 출처를 사람이 읽을 문장으로 돌려준다. 이상이 없으면 빈 리스트."""
     issues = []
@@ -510,7 +533,8 @@ def collection_issues(stamp):
         if onbid_n is None:
             issues.append(f"공매 {label}: 수집 파일 없음 (온비드 수집 실패)")
         elif onbid_n == 0:
-            issues.append(f"공매 {label}: 0건 (온비드 API 가 빈 결과를 돌려줌)")
+            if reason := onbid_empty_reason(stamp):
+                issues.append(f"공매 {label}: 0건 ({reason})")
         elif not (OUT_DIR / f"onbid_{slug}_detail_{stamp}.csv").exists():
             issues.append(f"공매 {label}: 목록 {onbid_n}건인데 상세 파일 없음 (상세조회·지표 단계 실패)")
 
@@ -535,6 +559,9 @@ def build_message(stamp, expected=None):
     if issues:
         parts.append("\n⚠️ <b>수집 이상</b> — GitHub Actions 로그를 확인하세요")
         parts.extend(f"• {html.escape(msg)}" for msg in issues)
+    notes = empty_notes(stamp)
+    if notes:
+        parts.append("\n" + "\n".join(html.escape(msg) for msg in notes))
 
     used = set()        # 상가·주택이 같이 쓴다
     for slug, title, rank_col, rank_label in SECTIONS:
@@ -567,9 +594,9 @@ def build_message(stamp, expected=None):
             parts.append("   <i>미검증: 매각물건명세서 작성 전이라 현황조사서 전입일만 확인 · "
                          "미조회: 명세서 작성 전이거나 아직 조회 안 함</i>")
 
-    if not has_items and issues:
+    if not has_items and (issues or notes):
         parts.append("\n오늘은 보낼 물건이 없습니다. 웹페이지는 물건이 있는 가장 최근 날짜를 보여 줍니다.")
-    return "\n".join(parts) if has_items or issues else None
+    return "\n".join(parts) if has_items or issues or notes else None
 
 
 # ---------------------------------------------------------------------------
