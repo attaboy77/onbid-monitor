@@ -56,7 +56,7 @@ class Api:
 
 @pytest.fixture
 def run(tmp_path, monkeypatch):
-    """run(api) → 텔레그램 메시지. 경매는 두 구분 모두 물건이 있는 날이다."""
+    """run(api) → 텔레그램 메시지. 경매는 두 구분 모두 물건이 있는 날이다. run.failed 는 수집이 실패로 끝났는지."""
     monkeypatch.setattr(kst, "today", lambda: DAY)
     monkeypatch.setattr(oc, "SERVICE_KEY", "k" * 10)
     monkeypatch.setattr(oc.time, "sleep", lambda s: None)
@@ -72,10 +72,12 @@ def run(tmp_path, monkeypatch):
 
     def go(api):
         monkeypatch.setattr(oc, "get_with_retry", api)
+        go.failed = False
         try:
             oc.main()
         except SystemExit as exc:
             assert exc.code == 1
+            go.failed = True
         # 상세조회 단계 흉내: 목록에 물건이 있으면 상세 파일이 생긴다
         listing = tmp_path / f"onbid_commercial_{DAY}.csv"
         if tg.csv_rows(listing):
@@ -105,24 +107,20 @@ NODATA = {"header": {"resultCode": "03", "resultMsg": "NODATA_ERROR"}}
     (Api(일산서구=NODATA), "경기도 고양시 일산서구 총건수 0건"),
     (Api(일산서구=[]), "경기도 고양시 일산서구 총건수 0건"),
     (Api(서울=([SHOP, *FILTERED], 900)), "서울특별시 900건 중 5건만 받음"),
-], ids=["오류 코드", "자료 없음", "총건수 0", "페이지가 끊김"])
-def test_api_problem_stays_a_warning(run, api, why):
+    (Api(덕양구=requests.ConnectTimeout("막힘")), "경기도 고양시 덕양구 요청 실패"),
+], ids=["오류 코드", "자료 없음", "총건수 0", "페이지가 끊김", "시간 초과"])
+def test_incomplete_region_fails_and_saves_nothing(run, tmp_path, api, why):
+    """한 지역이라도 다 못 받으면 저장하지 않고 실패로 끝낸다 (run_status 가 재시도를 띄운다)."""
     text = run(api)
-    assert "<b>수집 이상</b>" in text and f"• 공매 주택: 0건 (온비드 API 이상: {why})" in text
-    assert NOTE not in text
-
-
-def test_timeout_writes_nothing_and_warns(run, tmp_path):
-    text = run(Api(서울=requests.ConnectTimeout("막힘")))
-    assert not (tmp_path / f"onbid_residential_{DAY}.csv").exists()
-    assert "• 공매 주택: 수집 파일 없음 (온비드 수집 실패)" in text and NOTE not in text
-
-
-def test_timeout_after_a_good_run_same_day_warns(run):
-    """앞 실행이 남긴 0건 CSV 와 '정상' 기록을 보고 이상이 없다고 하면 안 된다."""
-    assert NOTE in run(Api())
-    text = run(Api(덕양구=requests.ConnectTimeout("막힘")))
-    assert "0건 (온비드 API 이상: 경기도 고양시 덕양구 요청 실패)" in text and NOTE not in text
+    assert run.failed and not list(tmp_path.glob("onbid_*.csv")) and not list(tmp_path.glob("*first_seen*"))
+    assert "<b>수집 이상</b>" in text and NOTE not in text
+    assert "• 공매 상가: 수집 파일 없음 (온비드 수집 실패)" in text
+    # 같은 날 앞 실행이 남긴 파일(0건 CSV·최초발견일)은 그대로 두고, 그 0건을 정상이라고 하지도 않는다
+    assert NOTE in run(Api()) and not run.failed
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.name != "onbid_status.json"}
+    text = run(api)
+    assert run.failed and f"• 공매 주택: 0건 (온비드 API 이상: {why})" in text and NOTE not in text
+    assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.name != "onbid_status.json"}
 
 
 @pytest.mark.parametrize("content", [None, "깨진 파일", '{"날짜": "2026-12-29", "이상": []}'],
@@ -141,3 +139,53 @@ def test_status_has_counts_only(run, tmp_path):
     status = json.loads(raw)
     assert status["지역"][SEOUL] == {"총건수": 5, "받음": 5} and len(status["지역"]) == len(oc.TARGETS)
     assert (status["날짜"], status["이상"]) == (DAY, []) and "비밀동" not in raw
+
+
+# --- 페이지를 넘기는 사이 총건수가 바뀌는 경우 ------------------------------------------
+
+def collect(monkeypatch, passes, size=2):
+    """passes: 읽을 때마다의 쪽별 (행 수, 총건수). 다 쓰면 마지막 것을 되풀이한다. (받은 행, 기록, 읽은 횟수)"""
+    state = {"pass": -1}
+
+    def fetch(params, page):
+        if page == 1:
+            state["pass"] += 1
+        pages = passes[min(state["pass"], len(passes) - 1)]
+        n, total = pages[page - 1] if page <= len(pages) else (0, 0)       # 끝을 넘긴 쪽은 NODATA
+        return [{"읽은 회": state["pass"]}] * n, total
+
+    monkeypatch.setattr(oc, "fetch_page", fetch)
+    monkeypatch.setattr(oc.time, "sleep", lambda s: None)
+    record = {}
+    rows = oc.collect_region({"lctnSdnm": SEOUL}, record)
+    return rows, record, state["pass"] + 1
+
+
+STEADY = [(2, 5), (2, 5), (1, 5)]
+
+
+def test_steady_total_is_read_once(monkeypatch):
+    rows, record, passes = collect(monkeypatch, [STEADY])
+    assert (len(rows), passes, oc.region_problem(record)) == (5, 1, "")
+
+
+@pytest.mark.parametrize("first", [
+    [(2, 6), (2, 5), (1, 5)],           # 줄었다: 개수는 맞지만 행이 밀려 하나를 건너뛰었을 수 있다 (2026-12-21 꼴)
+    [(2, 4), (2, 5), (1, 5)],           # 늘었다
+    [(2, 5), (2, 5)],                   # 마지막 쪽이 사라져 하나 모자라 보인다
+], ids=["줄어듦", "늘어남", "마지막 쪽이 사라짐"])
+def test_total_changed_while_paging_is_read_again_not_failed(monkeypatch, first):
+    rows, record, passes = collect(monkeypatch, [first, STEADY])
+    assert (len(rows), passes, oc.region_problem(record)) == (5, 2, "")
+    assert {r["읽은 회"] for r in rows} == {1}          # 앞서 읽은 것과 섞지 않는다
+
+
+def test_total_that_keeps_changing_is_accepted_when_all_received(monkeypatch):
+    rows, record, passes = collect(monkeypatch, [[(2, 6), (2, 5), (1, 5)]])
+    assert (len(rows), passes, oc.region_problem(record)) == (5, oc.REGION_PASSES, "")
+
+
+@pytest.mark.parametrize("pages", [[(2, 5), (1, 5), (1, 5)], [(2, 5), (2, 5)]], ids=["짧은 쪽", "끊긴 쪽"])
+def test_short_every_time_is_a_problem(monkeypatch, pages):
+    rows, record, passes = collect(monkeypatch, [pages])
+    assert passes == oc.REGION_PASSES and oc.region_problem(record) == "5건 중 4건만 받음"

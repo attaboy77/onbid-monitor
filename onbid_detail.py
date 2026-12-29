@@ -20,6 +20,14 @@ onbid_collect2.py 로 수집해 둔 CSV(data/onbid_commercial_*.csv, data/onbid_
 여러 물건이 연달아 실패하면 API 장애로 보고 남은 물건은 호출하지 않는다 (워크플로 제한 시간 보호).
 상세조회가 전부 실패해도 상세 컬럼을 비운 채 목록 데이터만으로 CSV를 만들고 경고만 남긴다.
 
+같은 날 다시 돌릴 때
+--------------------
+    이번 목록 수집이 성공했으면 (data/onbid_status.json) 상세를 새 목록 기준으로 다시 만든다. 목록에서 빠진
+    물건은 상세에서도 빠지고, 목록이 0건이면 그날의 상세·norisk 파일을 지운다. 예전에는 상세 파일이 있으면
+    건너뛰어서, 입찰이 끝나 목록에서 빠진 물건이 그날 텔레그램에 그대로 나갔다 (2026-12-24).
+    목록에 남은 물건의 상세조회가 실패하면 그날 앞서 받은 상세를 그대로 쓴다. 덮어쓰면 인수위험이 사라진다.
+    목록 수집이 실패했으면 이미 만든 상세 파일을 건드리지 않는다.
+
 주의
 ----
 이 API는 "현재 입찰 중이거나 입찰예정인 물건"만 조회된다. 오래된 CSV의 물건이
@@ -36,6 +44,7 @@ onbid_collect2.py 로 수집해 둔 CSV(data/onbid_commercial_*.csv, data/onbid_
     data/onbid_residential_detail_YYYY-MM-DD.csv
 """
 
+import json
 import os
 import re
 import sys
@@ -303,10 +312,39 @@ def latest_source(slug):
     return candidates[-1] if candidates else None
 
 
+def list_is_fresh(stamp):
+    """이번 실행의 목록 수집이 성공해 stamp 날짜 목록이 새로 받은 것인지 (onbid_collect2.write_status)."""
+    try:
+        status = json.loads((OUT_DIR / "onbid_status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return status.get("날짜") == stamp and status.get("이상") == []
+
+
+def keep_received(detail_df, path):
+    """이번에 상세를 못 받은 물건은 그날 앞서 받은 상세(path)로 채운다. (채운 표, 채운 물건 수)
+
+    뒤 단계(onbid_add_metrics.py)가 임대차정보·등기현황에서 인수위험을 다시 계산하므로 상세 칸만 되돌리면 된다.
+    """
+    if not path.exists():
+        return detail_df, 0
+    old = pd.read_csv(path, encoding="utf-8-sig", dtype={"물건관리번호": str, "PNU": str})
+    if "상세조회" not in old.columns:
+        return detail_df, 0
+    old = old[old["상세조회"] == "성공"].drop_duplicates("물건관리번호").set_index("물건관리번호")
+    lost = (detail_df["상세조회"] != "성공") & detail_df["물건관리번호"].isin(old.index)
+    kept = old.reindex(columns=DETAIL_COLUMNS).loc[detail_df.loc[lost, "물건관리번호"]].reset_index()
+    return pd.concat([detail_df[~lost], kept], ignore_index=True), int(lost.sum())
+
+
 def process(src_path):
     """원본 CSV 하나에 상세정보를 붙여 저장한다. 상세조회 성공 건수를 돌려준다 (대상 없으면 None)."""
     m = SRC_NAME_RE.fullmatch(src_path.name)
     slug = m.group(1) if m else "commercial"
+    # 결과 날짜는 원본 CSV 의 날짜를 따른다. 예전에는 실행 날짜를 붙여서, 그날 온비드 수집이 실패하면
+    # 전날 목록을 다시 조회해 '오늘' 상세 파일로 저장하는 바람에 옛 물건이 오늘 것처럼 보일 수 있었다.
+    stamp = m.group(2) if m else kst.today()
+    out_path = OUT_DIR / f"onbid_{slug}_detail_{stamp}.csv"
 
     print(f"\n원본 CSV: {src_path}")
     base = pd.read_csv(src_path, encoding="utf-8-sig", dtype={"물건관리번호": str, "PNU": str})
@@ -320,25 +358,34 @@ def process(src_path):
     mng_nos = base["물건관리번호"].dropna().unique().tolist()
     print(f"상세조회 대상 물건관리번호 {len(mng_nos)}건")
     if not mng_nos:
-        warn(f"{src_path.name}: 상세조회 대상이 0건입니다.")
+        if not list_is_fresh(stamp):
+            warn(f"{src_path.name}: 상세조회 대상이 0건입니다.")
+            return None
+        # 방금 받은 목록이 0건이다. 앞 실행이 만든 상세가 남아 있으면 없는 물건이 알림·웹페이지에 나간다.
+        for old in (out_path, OUT_DIR / f"onbid_{slug}_norisk_{stamp}.csv"):
+            if old.exists():
+                old.unlink()
+                print(f"목록이 0건이라 앞서 만든 {old.name} 을 지웠습니다.")
         return None
 
     detail_df, nodata, errors = build_detail_columns(mng_nos)
     ok = len(mng_nos) - len(nodata) - len(errors)
     print(f"상세조회 결과: 성공 {ok} / NODATA {len(nodata)} / 실패 {len(errors)} (총 {len(mng_nos)}건)")
+    detail_df, kept = keep_received(detail_df, out_path)
+    if kept:
+        print(f"이번에 못 받은 물건 중 {kept}건은 오늘 앞서 받은 상세를 그대로 씁니다.")
 
     # 성공이 0건이어도 CSV는 만든다. 상세 컬럼은 비어 있고, 뒤 단계는 목록 데이터만으로 진행한다
     # (onbid_add_metrics.py 가 상세조회 컬럼을 보고 해당 물건을 '권리 미확인'으로 표시한다).
-    if ok == 0:
+    if ok + kept == 0:
         warn(f"{src_path.name}: 상세조회 성공 0건 - 상세 컬럼 없이 목록 데이터만으로 진행합니다. "
              f"(NODATA {len(nodata)}, 실패 {len(errors)})")
 
     merged = base.merge(detail_df, on="물건관리번호", how="left")
+    # 인수위험은 다음 단계(onbid_add_metrics.py)가 계산해 덮어쓴다. 그 단계가 죽으면 이 칸이 없는 물건을 뒤에서
+    # 안전한 것으로 보므로 그때까지 미확인으로 둔다. 같은 날 다시 만들 때 앞서 계산한 표시가 사라지지 않게 한다.
+    merged["인수위험"] = "권리 미확인(인수위험 계산 전)"
 
-    # 결과 날짜는 원본 CSV 의 날짜를 따른다. 예전에는 실행 날짜를 붙여서, 그날 온비드 수집이 실패하면
-    # 전날 목록을 다시 조회해 '오늘' 상세 파일로 저장하는 바람에 옛 물건이 오늘 것처럼 보일 수 있었다.
-    stamp = m.group(2) if m else kst.today()
-    out_path = OUT_DIR / f"onbid_{slug}_detail_{stamp}.csv"
     merged.to_csv(out_path, index=False, encoding="utf-8-sig")
 
     print(f"{len(merged)}건을 {out_path} 에 저장했습니다. (상세조회 성공 {ok}/{len(mng_nos)}건)")
@@ -353,12 +400,14 @@ def main():
         if not sources:
             sys.exit("data/ 폴더에 onbid_commercial_*.csv / onbid_residential_*.csv 가 없습니다. "
                      "먼저 onbid_collect2.py 를 실행하세요.")
-        # 그날 온비드 수집이 실패하면 가장 최근 목록이 이미 처리한 전날 것이다. 다시 조회하지 않는다.
+        # 이번 온비드 수집이 실패하면 가장 최근 목록이 이미 처리한 것이다 (전날 것이거나 오늘 앞 실행의 것).
+        # 다시 조회하지 않는다. 수집이 성공했으면 같은 날 상세가 있어도 새 목록에 맞춰 다시 만든다.
         todo = []
         for p in sources:
             m = SRC_NAME_RE.fullmatch(p.name)
-            if m and (OUT_DIR / f"onbid_{m.group(1)}_detail_{m.group(2)}.csv").exists():
-                print(f"{p.name} 은 이미 상세조회한 날짜라 건너뜁니다 (오늘 온비드 수집 실패 추정).")
+            detail = OUT_DIR / f"onbid_{m.group(1)}_detail_{m.group(2)}.csv"
+            if detail.exists() and not list_is_fresh(m.group(2)):
+                print(f"{p.name} 은 이미 상세조회한 날짜라 건너뜁니다 (이번 온비드 수집 실패).")
             else:
                 todo.append(p)
         sources = todo

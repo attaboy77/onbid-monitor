@@ -26,8 +26,9 @@ API는 용도를 요청 조건으로 받지 못하므로 한 번에 받아서 CA
     data/onbid_residential_YYYY-MM-DD.csv   주택
     data/onbid_commercial_first_seen.json   상가 물건별 최초발견일 (신규 판정, update_first_seen 참고)
     data/onbid_residential_first_seen.json  주택 물건별 최초발견일
-    data/onbid_status.json                  API 응답 상태 (지역별 총건수·받은 건수·이상). 텔레그램이 '0건' 이
-                                            API 이상인지 필터 결과인지 가르는 데 쓴다. 물건 내용은 없다
+    data/onbid_status.json                  이번 수집의 상태 (지역별 총건수·받은 건수·이상). 텔레그램이 '0건' 이
+                                            API 이상인지 필터 결과인지 가르는 데, onbid_detail.py 가 목록이
+                                            새로 받은 것인지 아는 데 쓴다. 물건 내용은 없다
 """
 
 import json
@@ -172,6 +173,12 @@ REQUEST_TIMEOUT = (10, 60)     # (연결, 응답) 초
 SESSION = requests.Session()
 
 
+# 페이지를 넘기는 사이 목록이 바뀌면 행이 밀려 개수가 맞아도 몇 행을 건너뛸 수 있고, 마지막 쪽이 사라지면 한두 건
+# 모자라 보인다 (2026-12-21 서울: 3쪽과 4쪽 사이 1,087 → 1,067행). 둘 다 API 이상이 아니므로 몇 건까지 봐줄지
+# 정하는 대신 그 지역을 처음부터 다시 받는다. 이만큼 읽어도 받은 행이 총건수보다 적으면 덜 받은 것으로 본다.
+REGION_PASSES = 3
+
+
 def get_with_retry(query):
     for attempt, wait in enumerate((*RETRY_WAITS, None), 1):
         try:
@@ -239,27 +246,41 @@ def fetch_page(params, page, rows=None):
     return items, int(body.get("totalCount", 0))
 
 
-def collect_region(params, record):
-    """한 지역의 전체 페이지. record(dict)에 총건수·받음(건수)·오류(응답 오류로 멈췄는지)를 적는다."""
-    record.update({"총건수": 0, "받음": 0, "오류": False})
-    label = " ".join(params.values())
-    print(f"\n[{label}]")
-
-    rows, page = [], 1
+def read_pages(params):
+    """한 지역을 1쪽부터 끝까지 한 번 읽는다. (행 목록, 쪽마다 받은 총건수 목록, 오류 응답으로 멈췄는지)"""
+    rows, totals, page = [], [], 1
     while True:
         items, total = fetch_page(params, page)
-        record["오류"] = total is None
-        record["총건수"] = total or record["총건수"]
+        if total is None:
+            return rows, totals, True
+        if total:
+            totals.append(total)
         if not items:
             break
         rows.extend(items)
-        record["받음"] = len(rows)
         print(f"  {len(rows)} / {total}")
         if len(rows) >= total:
             break
         page += 1
         time.sleep(0.3)      # 서버 배려
+    return rows, totals, False
 
+
+def collect_region(params, record):
+    """한 지역의 전체 행. record(dict)에 총건수·받음(건수)·오류(오류 응답으로 멈췄는지)를 적는다.
+
+    총건수가 읽는 내내 같고 그만큼 받았을 때만 바로 끝낸다. 아니면 처음부터 다시 읽는다 (REGION_PASSES 참고).
+    마지막까지 총건수가 바뀌더라도 마지막 총건수만큼 받았으면 정상이다.
+    """
+    print(f"\n[{' '.join(params.values())}]")
+    for attempt in range(1, REGION_PASSES + 1):
+        rows, totals, error = read_pages(params)
+        record.update({"총건수": totals[-1] if totals else 0, "받음": len(rows), "오류": error})
+        if error or not totals or (len(set(totals)) == 1 and len(rows) >= totals[0]):
+            break
+        if attempt < REGION_PASSES:
+            print(f"  총건수가 도중에 바뀌었거나({totals[0]} → {totals[-1]}) 덜 받아({len(rows)}건) "
+                  f"처음부터 다시 받습니다 ({attempt + 1}/{REGION_PASSES})")
     return rows
 
 
@@ -272,7 +293,7 @@ def write_status(regions, problems):
 
 
 def region_problem(record):
-    """한 지역의 응답에 이상이 있으면 짧은 설명, 없으면 ''."""
+    """한 지역의 응답에 이상이 있으면 짧은 설명, 없으면 ''. 이상이 있으면 그날 것을 저장하지 않는다."""
     if record["오류"]:
         return "응답 오류"
     if not record["총건수"]:
@@ -629,39 +650,40 @@ def main():
     print(f"인증키 길이: {len(SERVICE_KEY)}자 (끝 4자리: ...{SERVICE_KEY[-4:]})")
 
     # 도중에 죽어도 같은 날 앞 실행의 '정상' 기록이 남지 않게 먼저 덮어 둔다.
-    regions, problems = {}, []
+    regions = {}
     write_status(regions, ["수집이 끝나지 않음"])
 
-    raw, failed = [], []
+    raw, failed = [], ""
     for target in TARGETS:
-        label = " ".join(target.values())
-        record = {}
+        label, record = " ".join(target.values()), {}
         try:
-            raw.extend(collect_region(target, record))
+            rows = collect_region(target, record)
             regions[label] = record
-            if problem := region_problem(record):
-                problems.append(f"{label} {problem}")
+            problem = region_problem(record)
         except requests.RequestException as exc:
             print(f"  ! 요청 실패: {exc}")
-            failed.append(label)
-            problems.append(f"{label} 요청 실패")
+            problem = "요청 실패"
+        if problem:
             # 한 지역이라도 빠지면 아래에서 아무것도 저장하지 않는다. 남은 지역을 받아도 버리므로 바로 멈추고
             # 새 실행의 재시도에 맡긴다 (2026-12-23: 연결이 막힌 채 네 지역을 다 돌며 7분을 썼다).
             print("  남은 지역은 시도하지 않습니다.")
+            failed = f"{label} {problem}"
             break
+        raw.extend(rows)
 
-    # 일부 지역이라도 못 받았으면 결과가 불완전하다. 불완전한 결과를 저장하면 그날 CSV 가 0건처럼 보이고
-    # 최초발견일 파일에서 빠진 물건이 지워져 다음에 멀쩡한 물건이 '신규'로 쏟아진다. 그래서 아무것도
-    # 저장하지 않고 종료 코드 1 로 끝낸다. 워크플로는 이 단계가 실패해도 계속 진행하고, 그날 파일이
-    # 없으니 텔레그램에 '공매 수집 파일 없음' 경고가 붙고 웹페이지는 직전 날짜를 보여 준다.
-    if failed or not raw:
-        write_status(regions, problems)
-        print(f"\n::error::온비드 수집 불완전 — 실패 지역: {', '.join(failed) or '없음'}, 수집 {len(raw)}건. 저장하지 않습니다.")
+    # 일부 지역이라도 못 받았으면 (시간 초과·오류 응답·총건수 0건·총건수보다 덜 받음) 결과가 불완전하다.
+    # 불완전한 결과를 저장하면 그날 CSV 가 0건처럼 보이고 최초발견일 파일에서 빠진 물건이 지워져 다음에 멀쩡한
+    # 물건이 '신규'로 쏟아진다. 그래서 아무것도 저장하지 않고 종료 코드 1 로 끝낸다. 워크플로는 이 단계가
+    # 실패해도 계속 진행하고 30분 뒤 다시 돌린다. 그날 파일이 없으면 텔레그램에 '공매 수집 파일 없음' 경고가
+    # 붙고 웹페이지는 직전 날짜를 보여 준다.
+    if failed:
+        write_status(regions, [failed])
+        print(f"\n::error::온비드 수집 불완전 — {failed}. 저장하지 않습니다.")
         sys.exit(1)
 
     print(f"\n총 {len(raw)}건 수집. 필터를 적용합니다.")
     save_categories(raw)
-    write_status(regions, problems)
+    write_status(regions, [])
 
 
 def save_categories(raw):
