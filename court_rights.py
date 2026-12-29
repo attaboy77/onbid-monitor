@@ -10,6 +10,8 @@ court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv �
     그 밖의 물건                                 물건 상세 캐시(court_collect.fill_details)의 명세서 요약으로
                                                  판정한다. 점유자 표가 캐시에 없으면 그때만 상세·PDF 를 받는다
                                                  (한 번에 NON_TOP_PDF_MAX 건, 매각기일이 가까운 것부터)
+    사이트 접속이나 개별 조회가 실패하면         TOP 20 도 두 캐시(명세서 요약·점유자 표)로 판정한다.
+                                                 캐시도 없으면 '권리 미확인(조회 실패)' 로 둔다
 
 호출 구조 (2026-10 Playwright 캡처, 로그인 없이 requests 로 동작)
 ------------------------------------------------------------------
@@ -62,10 +64,15 @@ court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv �
 
 명세서를 아직 못 본 TOP 20 밖 물건 (권리확인 = 미조회)
     명세서가 아직 없거나(매각기일 1주 전까지 작성된다), 상세 캐시가 없거나, 그날 PDF 조회 한도를 넘은 물건.
+    조회하려다 실패한 물건은 여기가 아니라 아래 '조회 실패' 다.
     예전처럼 물건비고에서 뽑은 경고에 선순위·대항력·유치권·법정지상권이 있으면 그 단어를 인수위험에 넣는다.
 
 조회 실패 (권리확인 = 조회실패)
-    인수위험 = '권리 미확인(조회 실패)'. 온비드의 상세조회 실패와 같이 안전한 물건으로 섞이지 않게 한다.
+    접속·조회가 실패했고 캐시로도 판정할 수 없는 물건. TOP 20 안팎을 가리지 않는다.
+    인수위험 = '권리 미확인(조회 실패)'. 온비드의 상세조회 실패와 같이 안전한 물건으로 섞이지 않게 한다
+    (텔레그램 TOP 에서 빠지고, 실질매입가는 '보증금 모름' 이 된다).
+    예전에는 접속이 안 되면 TOP 20 을 미조회로 덮어써서, 이미 확인한 인수위험·인수보증금이 사라지고
+    선순위 임차인이 있는 물건이 가장 싸 보였다 (2026-12-29, 40건).
 
 캐시
 ----
@@ -201,6 +208,7 @@ SPEC = "명세서"
 UNVERIFIED = "미검증"
 NOT_CHECKED = "미조회"
 FAILED = "조회실패"
+RISK_FAILED = "권리 미확인(조회 실패)"
 
 
 # ---------------------------------------------------------------------------
@@ -790,6 +798,18 @@ def judge_cached(spec, cache, stamp):
     return {**spec_columns(spec), "권리확인": SPEC, "인수위험": risk, "인수보증금": deposit, "선순위임차인수": n}
 
 
+def judge_offline(row, cache, stamp, details):
+    """접속·조회가 실패한 물건: 저장된 명세서 요약·점유자 표로 판정한다. 캐시가 없으면 조회실패.
+
+    조회 도중 상세까지는 받아 명세서가 재작성된 것을 알았는데 PDF 를 못 읽었으면, 옛 명세서로 판정하지
+    않고 조회실패로 둔다 (details 는 이미 새 명세서를 가리키고 점유자 표가 없다).
+    """
+    spec = (details.get(item_key(row)) or {}).get("spec")
+    if has_occupants(cache, spec):
+        return judge_cached(spec, cache, stamp)
+    return {"권리확인": FAILED, "인수위험": RISK_FAILED}
+
+
 def check_item(client, row, cache, stamp, details):
     """물건 하나의 판정 컬럼 dict. 상세를 새로 받아 상세 캐시(details)도 갱신한다."""
     code = client.court_codes.get(str(row["법원"]).strip())
@@ -841,7 +861,7 @@ def cache_text(cache):
 
 RISK_LABELS = {
     "선순위임차인 인수", "주의(선순위임차인 배당요구)", "주의(최선순위 불명)", "인수권리 있음", "법정지상권",
-    "주의(명세서 비고)", RISK_LESSEE_UNKNOWN, RISK_RESIDENT, "주의(현황조사 전입)", "권리 미확인(조회 실패)",
+    "주의(명세서 비고)", RISK_LESSEE_UNKNOWN, RISK_RESIDENT, "주의(현황조사 전입)", RISK_FAILED,
 }
 LEGACY_RISK_RE = re.compile(r"물건비고: (?:" + "|".join(INHERIT_RISK_WORDS) + r")(?: (?:"
                             + "|".join(INHERIT_RISK_WORDS) + r"))*")
@@ -1022,18 +1042,22 @@ def process(path, client, cache, details, stamp, rank_col, budget):
     top = df.sort_values(rank_col, na_position="last").head(TOP_N)
     for idx, row in top.iterrows():
         label = f"{row['법원']} {row['사건번호']}-{int(row['물건번호'])}"
-        if client is None:
-            continue            # 사이트 접속 자체가 안 되면 예전처럼 미조회(물건비고 판정)로 둔다
-        try:
-            result = check_item(client, row, cache, stamp, details)
-        except Exception as exc:  # 한 물건 실패로 나머지를 버리지 않는다
-            warn(f"{label}: 권리 조회 실패 ({type(exc).__name__}: {str(exc)[:120]})")
-            df.loc[idx, ["권리확인", "인수위험"]] = [FAILED, "권리 미확인(조회 실패)"]
-            continue
+        offline = client is None
+        if not offline:
+            try:
+                result = check_item(client, row, cache, stamp, details)
+            except Exception as exc:  # 한 물건 실패로 나머지를 버리지 않는다
+                warn(f"{label}: 권리 조회 실패, 캐시로 판정합니다 ({type(exc).__name__}: {str(exc)[:120]})")
+                offline = True
+        if offline:
+            result = judge_offline(row, cache, stamp, details)
         for col, value in result.items():
             df.at[idx, col] = value
-        print(f"  {label}: {result['권리확인']} · 선순위 {result['선순위임차인수']}명 · {result['인수위험'] or '인수 요인 없음'}")
-        time.sleep(0.5)
+        seniors = f" · 선순위 {result['선순위임차인수']}명" if "선순위임차인수" in result else ""
+        print(f"  {label}: {result['권리확인']}{' (캐시)' if offline and seniors else ''}{seniors} · "
+              f"{result['인수위험'] or '인수 요인 없음'}")
+        if client is not None:
+            time.sleep(0.5)
 
     counts = df.loc[top.index, "권리확인"].value_counts().to_dict()
     risky = (df.loc[top.index, "인수위험"] != "").sum()
@@ -1044,28 +1068,31 @@ def process(path, client, cache, details, stamp, rank_col, budget):
     rest = rest.assign(_sale=rest.apply(sale_of, axis=1)).sort_values("_sale")
     cached = fetched = 0
     for idx, row in rest.iterrows():
-        spec = (details.get(item_key(row)) or {}).get("spec")
-        if not spec_key(spec):
-            continue            # 명세서 없음 또는 상세 캐시 없음 → 미조회 그대로
+        entry = details.get(item_key(row))
+        spec = (entry or {}).get("spec")
+        if not spec_key(spec) and (entry or client is not None):
+            continue            # 명세서 작성 전이거나 아직 조회 안 함 → 미조회 그대로
         try:
             if has_occupants(cache, spec):
                 result = judge_cached(spec, cache, stamp)
                 cached += 1
-            elif client is not None and budget["pdf"] > 0:
+            elif client is None:
+                result = judge_offline(row, cache, stamp, details)      # 접속 실패 + 캐시 없음 → 조회실패
+            elif budget["pdf"] > 0:
                 budget["pdf"] -= 1
                 result = check_item(client, row, cache, stamp, details)
                 fetched += 1
                 time.sleep(0.5)
             else:
-                continue
+                continue        # 그날 조회 한도를 넘음 → 미조회 그대로
         except Exception as exc:
-            # TOP 밖은 실패해도 예전처럼 미조회로 둔다 (조회 실패로 바꾸면 안전한 물건이 목록에서 빠진다)
             print(f"  ! {row['법원']} {row['사건번호']}-{int(row['물건번호'])}: 명세서 조회 실패 ({type(exc).__name__})")
-            continue
+            result = judge_offline(row, cache, stamp, details)
         for col, value in result.items():
             df.at[idx, col] = value
     left = (df.loc[rest.index, "권리확인"] == NOT_CHECKED).sum()
-    print(f"  TOP 밖 {len(rest)}건: 캐시로 판정 {cached} · 새로 조회 {fetched} · 미조회 {left}")
+    failed = (df.loc[rest.index, "권리확인"] == FAILED).sum()
+    print(f"  TOP 밖 {len(rest)}건: 캐시로 판정 {cached} · 새로 조회 {fetched} · 미조회 {left} · 조회실패 {failed}")
     # 위에서 상세를 새로 받으며 기일내역(dxdy)이 처음 생긴 물건이 있다. court_collect 가 CSV 를 쓴 뒤라
     # 그대로 두면 옛 가격이 남으므로, 방금 갱신한 상세 캐시로 가격·수익 컬럼을 한 번 더 맞춘다.
     reprice(df, details, stamp, category)
@@ -1092,7 +1119,7 @@ def main():
         client = CourtClient()
         client.aee = court_aee.load()      # TOP 20 을 날마다 새로 받을 때 요항표도 갱신된다
     except Exception as exc:
-        # 접속이 안 돼도 캐시만으로 TOP 밖 물건은 판정할 수 있다. TOP 20 은 미조회로 남는다.
+        # 접속이 안 돼도 캐시가 있는 물건은 TOP 20 까지 판정할 수 있다. 캐시가 없으면 조회실패로 남는다.
         warn(f"법원경매 사이트 접속 실패: 캐시로만 권리분석합니다 ({type(exc).__name__}: {str(exc)[:120]})")
         client = None
 
