@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import kst  # noqa: E402
 import onbid_collect2 as oc  # noqa: E402
 import onbid_telegram as tg  # noqa: E402
+import run_status  # noqa: E402
 
 DAY = "2026-12-30"
 SEOUL = "서울특별시"
@@ -104,11 +105,15 @@ NODATA = {"header": {"resultCode": "03", "resultMsg": "NODATA_ERROR"}}
 
 @pytest.mark.parametrize("api, why", [
     (Api(일산서구=ERROR), "경기도 고양시 일산서구 응답 오류"),
-    (Api(일산서구=NODATA), "경기도 고양시 일산서구 총건수 0건"),
-    (Api(일산서구=[]), "경기도 고양시 일산서구 총건수 0건"),
+    (Api(서울=NODATA), "서울특별시 총건수 0건"),
+    (Api(서울=[]), "서울특별시 총건수 0건"),
+    (Api(덕양구=NODATA, 일산동구=[], 일산서구=NODATA), "고양시 3개 구 모두 총건수 0건"),
+    (Api(덕양구=[], 일산동구=[], 일산서구=ERROR), "경기도 고양시 일산서구 응답 오류"),
+    (Api(덕양구=[], 일산서구=([SHOP], 9)), "경기도 고양시 일산서구 9건 중 1건만 받음"),
     (Api(서울=([SHOP, *FILTERED], 900)), "서울특별시 900건 중 5건만 받음"),
     (Api(덕양구=requests.ConnectTimeout("막힘")), "경기도 고양시 덕양구 요청 실패"),
-], ids=["오류 코드", "자료 없음", "총건수 0", "페이지가 끊김", "시간 초과"])
+], ids=["오류 코드", "서울 자료 없음", "서울 0건", "고양 세 구 0건", "두 구 0건 + 오류", "한 구 0건 + 덜 받음",
+        "페이지가 끊김", "시간 초과"])
 def test_incomplete_region_fails_and_saves_nothing(run, tmp_path, api, why):
     """한 지역이라도 다 못 받으면 저장하지 않고 실패로 끝낸다 (run_status 가 재시도를 띄운다)."""
     text = run(api)
@@ -121,6 +126,28 @@ def test_incomplete_region_fails_and_saves_nothing(run, tmp_path, api, why):
     text = run(api)
     assert run.failed and f"• 공매 주택: 0건 (온비드 API 이상: {why})" in text and NOTE not in text
     assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.name != "onbid_status.json"}
+
+
+@pytest.mark.parametrize("zero", [[], NODATA], ids=["정상 코드 0건", "자료 없음"])
+@pytest.mark.parametrize("names", [["일산서구"], ["덕양구"], ["덕양구", "일산동구"]], ids="+".join)
+def test_empty_goyang_district_is_saved_with_a_note(run, tmp_path, monkeypatch, names, zero):
+    """고양시 구 하나나 둘이 0건이면 나머지를 저장하고 한 줄로만 알린다. 경고도 재시도도 없다."""
+    text = run(Api(**dict.fromkeys(names, zero)))
+    assert not run.failed and tg.csv_rows(tmp_path / f"onbid_commercial_{DAY}.csv") == 1
+    assert "수집 이상" not in text
+    lines = text.split("\n")
+    assert [x for x in lines if "온비드 물건 0건" in x] == [f"공매 {n}: 온비드 물건 0건" for n in names]
+    assert lines.count(NOTE) == 1                       # 구분별 0건 안내는 그대로
+    # 재시도 여부는 수집 단계 결과와 파일로 정한다
+    monkeypatch.setattr(run_status, "DATA", tmp_path)
+    assert run_status.judge("공매", "success", DAY) == (run_status.OK, "")
+
+
+def test_empty_district_note_only_when_collection_was_fine(run):
+    assert "온비드 물건 0건" not in run(Api())
+    run(Api(일산서구=[]))
+    text = run(Api(일산서구=ERROR))                       # 같은 날 다시 돌려 실패하면 0건이라고 하지 않는다
+    assert run.failed and "온비드 물건 0건" not in text and "수집 이상" in text
 
 
 @pytest.mark.parametrize("content", [None, "깨진 파일", '{"날짜": "2026-12-29", "이상": []}'],
@@ -189,3 +216,15 @@ def test_total_that_keeps_changing_is_accepted_when_all_received(monkeypatch):
 def test_short_every_time_is_a_problem(monkeypatch, pages):
     rows, record, passes = collect(monkeypatch, [pages])
     assert passes == oc.REGION_PASSES and oc.region_problem(record) == "5건 중 4건만 받음"
+
+
+def test_zero_is_confirmed_before_it_is_believed(monkeypatch):
+    rows, record, passes = collect(monkeypatch, [[(0, 0)], STEADY])         # 잠깐 0건이라고 했다가 정상
+    assert (len(rows), passes, oc.region_problem(record)) == (5, 2, "")
+    rows, record, passes = collect(monkeypatch, [[(0, 0)]])
+    assert (len(rows), passes, oc.region_problem(record)) == (0, oc.REGION_PASSES, oc.EMPTY)
+
+
+def test_zero_after_items_were_seen_is_short_not_empty(monkeypatch):
+    rows, record, _ = collect(monkeypatch, [[(2, 5), (1, 5)], [(0, 0)]])    # 5건이라더니 0건이라고 한다
+    assert rows == [] and oc.region_problem(record) == "5건 중 0건만 받음"

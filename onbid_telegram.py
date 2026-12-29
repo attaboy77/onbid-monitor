@@ -502,16 +502,22 @@ def csv_rows(path):
         return 0
 
 
-def onbid_empty_reason(stamp):
-    """공매 목록이 0건일 때 의심할 까닭. API 가 정상으로 응답했고 필터 결과만 0건이면 ''.
-
-    onbid_collect2.py 가 남긴 data/onbid_status.json 으로 가른다. 그날 기록이 없으면 정상이라고 보지 않는다.
-    """
+def onbid_status(stamp):
+    """onbid_collect2.py 가 남긴 그날의 수집 상태 (data/onbid_status.json). 그날 것이 아니거나 못 읽으면 {}."""
     try:
         status = json.loads((OUT_DIR / "onbid_status.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        status = {}
-    if status.get("날짜") != stamp or "이상" not in status:
+        return {}
+    return status if status.get("날짜") == stamp and "이상" in status else {}
+
+
+def onbid_empty_reason(stamp):
+    """공매 목록이 0건일 때 의심할 까닭. API 가 정상으로 응답했고 필터 결과만 0건이면 ''.
+
+    그날 기록이 없으면 정상이라고 보지 않는다.
+    """
+    status = onbid_status(stamp)
+    if not status:
         return "온비드 API 응답 기록이 없어 원인을 알 수 없음"
     if status["이상"]:
         return "온비드 API 이상: " + ", ".join(status["이상"])
@@ -519,9 +525,16 @@ def onbid_empty_reason(stamp):
 
 
 def empty_notes(stamp):
-    """API 는 정상인데 조건을 통과한 공매 물건이 없는 구분. 이상이 아니므로 경고와 따로 한 줄씩 적는다."""
-    return [f"공매 {title.split(' ', 1)[-1]}: 조건에 맞는 물건 없음" for slug, title, _, _ in SECTIONS
-            if csv_rows(OUT_DIR / f"onbid_{slug}_{stamp}.csv") == 0 and not onbid_empty_reason(stamp)]
+    """수집은 정상인데 공매 물건이 없는 지역(온비드에 0건)과 구분(조건을 통과한 것이 0건).
+
+    이상이 아니므로 경고와 따로 한 줄씩 적는다.
+    """
+    status = onbid_status(stamp)
+    regions = {} if status.get("이상") else status.get("지역", {})
+    notes = [f"공매 {name.split()[-1]}: 온비드 물건 0건" for name, r in regions.items() if not r["총건수"]]
+    notes += [f"공매 {title.split(' ', 1)[-1]}: 조건에 맞는 물건 없음" for slug, title, _, _ in SECTIONS
+              if csv_rows(OUT_DIR / f"onbid_{slug}_{stamp}.csv") == 0 and not onbid_empty_reason(stamp)]
+    return notes
 
 
 def collection_issues(stamp):

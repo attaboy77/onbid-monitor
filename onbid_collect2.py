@@ -86,6 +86,10 @@ TARGETS = [
     {"lctnSdnm": "경기도", "lctnSggnm": "고양시 일산서구"},
 ]
 
+# 이 지역들은 공매 물건이 몇 건뿐이라 정말 0건인 날이 있을 수 있다. 하나나 둘이 0건이면 나머지를 저장하고 텔레그램에
+# 한 줄로 알린다. 셋 다 0건이거나 서울이 0건이면 이상으로 보고 저장하지 않는다 (main 참고).
+MAY_BE_EMPTY = [t for t in TARGETS if t.get("lctnSggnm", "").startswith("고양시 ")]
+
 PRPT_DIV_CD = "0007"        # 압류재산
 PVCT_TRGT_YN = "N"          # 수의계약가능여부. 필수 파라미터다
 DISPOSAL_SALE = "0001"      # 매각 (임대 제외)
@@ -195,7 +199,11 @@ def get_with_retry(query):
 
 
 def fetch_page(params, page, rows=None):
-    """(물건 목록, 총건수). 자료가 없다는 정상 응답은 ([], 0), 응답을 알아볼 수 없거나 오류 코드면 ([], None)."""
+    """(물건 목록, 총건수). 자료가 없다는 응답은 ([], 0), 응답을 알아볼 수 없거나 오류 코드면 ([], None).
+
+    NODATA_ERROR 가 '정말 0건' 인지 '요청한 지역 이름이 틀림' 인지는 응답만으로 가를 수 없다. 2026-12-29 까지의
+    로그에 이 응답이 온 적이 없고 공식 문서도 확인하지 못했다. 0건으로 보되 로그에 남긴다.
+    """
     rows = rows or PAGE_ROWS
     query = {
         "serviceKey": SERVICE_KEY,
@@ -231,6 +239,7 @@ def fetch_page(params, page, rows=None):
     if code != "00":
         msg = header.get("resultMsg")
         if msg == "NODATA_ERROR":
+            print("    자료 없음(NODATA_ERROR) 응답")
             return [], 0
         if msg:
             print(f"    ! {msg}")
@@ -271,14 +280,21 @@ def collect_region(params, record):
 
     총건수가 읽는 내내 같고 그만큼 받았을 때만 바로 끝낸다. 아니면 처음부터 다시 읽는다 (REGION_PASSES 참고).
     마지막까지 총건수가 바뀌더라도 마지막 총건수만큼 받았으면 정상이다.
+    0건도 다시 확인한다. 한 번이라도 물건이 있다고 했으면 뒤에 0건이라고 해도 0건으로 치지 않는다 (덜 받음이 된다).
     """
+    known = 0       # 가장 최근에 들은 0 이 아닌 총건수
     print(f"\n[{' '.join(params.values())}]")
     for attempt in range(1, REGION_PASSES + 1):
         rows, totals, error = read_pages(params)
-        record.update({"총건수": totals[-1] if totals else 0, "받음": len(rows), "오류": error})
-        if error or not totals or (len(set(totals)) == 1 and len(rows) >= totals[0]):
+        known = totals[-1] if totals else known
+        record.update({"총건수": known, "받음": len(rows), "오류": error})
+        if error or (len(set(totals)) == 1 and len(rows) >= totals[0]):
             break
-        if attempt < REGION_PASSES:
+        if attempt == REGION_PASSES:
+            break
+        if not totals:
+            print(f"  0건이 맞는지 다시 확인합니다 ({attempt + 1}/{REGION_PASSES})")
+        else:
             print(f"  총건수가 도중에 바뀌었거나({totals[0]} → {totals[-1]}) 덜 받아({len(rows)}건) "
                   f"처음부터 다시 받습니다 ({attempt + 1}/{REGION_PASSES})")
     return rows
@@ -292,12 +308,18 @@ def write_status(regions, problems):
     (OUT_DIR / "onbid_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
+EMPTY = "총건수 0건"
+
+
 def region_problem(record):
-    """한 지역의 응답에 이상이 있으면 짧은 설명, 없으면 ''. 이상이 있으면 그날 것을 저장하지 않는다."""
+    """한 지역의 응답에 이상이 있으면 짧은 설명, 없으면 ''. 이상이 있으면 그날 것을 저장하지 않는다.
+
+    총건수 0건은 여기서는 이상이다. 고양시 구는 main 이 따로 봐준다 (MAY_BE_EMPTY).
+    """
     if record["오류"]:
         return "응답 오류"
     if not record["총건수"]:
-        return "총건수 0건"
+        return EMPTY
     if record["받음"] < record["총건수"]:
         return f"{record['총건수']}건 중 {record['받음']}건만 받음"
     return ""
@@ -653,7 +675,7 @@ def main():
     regions = {}
     write_status(regions, ["수집이 끝나지 않음"])
 
-    raw, failed = [], ""
+    raw, failed, empty = [], "", []
     for target in TARGETS:
         label, record = " ".join(target.values()), {}
         try:
@@ -663,6 +685,12 @@ def main():
         except requests.RequestException as exc:
             print(f"  ! 요청 실패: {exc}")
             problem = "요청 실패"
+        if problem == EMPTY and target in MAY_BE_EMPTY:
+            empty.append(target)
+            if len(empty) < len(MAY_BE_EMPTY):
+                print("  0건으로 보고 나머지 지역을 계속 받습니다.")
+                continue
+            label, problem = "고양시", f"{len(empty)}개 구 모두 {EMPTY}"
         if problem:
             # 한 지역이라도 빠지면 아래에서 아무것도 저장하지 않는다. 남은 지역을 받아도 버리므로 바로 멈추고
             # 새 실행의 재시도에 맡긴다 (2026-12-23: 연결이 막힌 채 네 지역을 다 돌며 7분을 썼다).
@@ -671,7 +699,7 @@ def main():
             break
         raw.extend(rows)
 
-    # 일부 지역이라도 못 받았으면 (시간 초과·오류 응답·총건수 0건·총건수보다 덜 받음) 결과가 불완전하다.
+    # 일부 지역이라도 못 받았으면 (시간 초과·오류 응답·총건수보다 덜 받음, 서울이나 고양시 전체가 0건) 결과가 불완전하다.
     # 불완전한 결과를 저장하면 그날 CSV 가 0건처럼 보이고 최초발견일 파일에서 빠진 물건이 지워져 다음에 멀쩡한
     # 물건이 '신규'로 쏟아진다. 그래서 아무것도 저장하지 않고 종료 코드 1 로 끝낸다. 워크플로는 이 단계가
     # 실패해도 계속 진행하고 30분 뒤 다시 돌린다. 그날 파일이 없으면 텔레그램에 '공매 수집 파일 없음' 경고가
