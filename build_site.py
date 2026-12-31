@@ -57,8 +57,10 @@ from pnu import bjd_codes, eum_pnu  # noqa: F401  (tests 가 build_site.eum_pnu 
 from court_collect import building_rows
 from court_rights import (
     CACHE_PATH as RIGHTS_CACHE_PATH, DETAIL_CACHE_PATH, DXDY_KIND_NAMES, DXDY_RESULT_NAMES, DXDY_SALE, DXDY_SOLD,
-    DXDY_UNPAID, DEPOSIT_UNKNOWN, DEPOSIT_UNKNOWN_WARN, OVER_APPRAISAL_WARN, item_key, jeonse_lessees, spec_key,
+    DXDY_UNPAID, DEPOSIT_UNKNOWN, DEPOSIT_UNKNOWN_WARN, OVER_APPRAISAL_WARN, RISK_EARLY_RESIDENT,
+    early_residents, item_key, jeonse_lessees, spec_key,
 )
+RESIDENT_CHECK = "전입세대확인서로 확인 필요"         # '전입 전 거주 의심' 인 물건의 상세페이지에 적는다
 LIST_HIDDEN_WARNINGS = (OVER_APPRAISAL_WARN, DEPOSIT_UNKNOWN_WARN)
 from onbid_telegram import (
     COURT_CASE_SEARCH_URL,
@@ -220,13 +222,17 @@ def load_rent_match(stamp):
 
 
 def rent_match_of(row, market):
-    """이 물건의 매칭 결과. 지난 날짜 결과인데 그 뒤 최저가·인수보증금이 바뀌었으면 판정이 틀리므로 쓰지 않는다."""
+    """이 물건의 매칭 결과. 지난 날짜 결과인데 그 뒤 최저가·인수보증금이 바뀌었으면 판정이 틀리므로 쓰지 않는다.
+
+    그 뒤 보증금을 모르는 물건이 됐는데 판정을 보류하지 않은 결과도 마찬가지다 ('인수보증금 없음' 으로 보인다).
+    """
     m = market.get((row["출처"], row.get("물건관리번호")))
     if not m or is_missing(m.get("필요월세")):
         return m
     same_need = abs(float(m["필요월세"]) - (num(row.get("필요월세")) or 0) / 10_000) < 0.11
     same_deposit = (num(m.get("인수보증금")) or 0) == rent_market.deposit_of(row)
-    return m if same_need and same_deposit else None
+    now_unknown = rent_market.hold_reason(row) == rent_market.HOLD_UNKNOWN and is_missing(m.get("보류사유"))
+    return m if same_need and same_deposit and not now_unknown else None
 
 
 def rent_note(stamp, day):
@@ -619,11 +625,14 @@ def tenant_section(spec, occupants):
         return '<p>명세서상 조사된 임차인이 없습니다.</p>'
     flags = {"주거점유자": "주거점유자 (임차인 여부 불명)", "임차인정보불명": "임차인 정보 불명"}
     holders = jeonse_lessees(occupants, senior, spec.get("최선순위"))
+    early = early_residents(occupants, senior, spec.get("최선순위"))
     body = []
     for o in sorted(occupants, key=lambda o: o.get("전입") or 99999999):
         move_in = o.get("전입")
         if o in holders:        # 전입이 최선순위보다 늦어도 '없음' 이라고 하면 안 된다
             power = '<span class="risk">주의 (전세권 겸 임차인 의심)</span>'
+        elif o in early:
+            power = '<span class="risk">주의 (전입 전 거주 의심)</span>'
         elif senior is None or move_in is None:
             power = '<span class="warn">판단 불가</span>'
         elif move_in < senior:
@@ -634,7 +643,7 @@ def tenant_section(spec, occupants):
         deadline = spec.get("배당요구종기")
         if o.get("배당요구") and deadline and o["배당요구"] > deadline:
             claim += ' <span class="warn">(종기 후)</span>'
-        note = flags.get(o.get("플래그"), "")
+        note = " · ".join(filter(None, [flags.get(o.get("플래그"), ""), RESIDENT_CHECK if o in early else ""]))
         body.append([escape(fmt_ymd(move_in)), escape(fmt_ymd(o.get("확정"))),
                      escape(fmt_won(o.get("보증금"))) if o.get("보증금") else "-", claim, power,
                      f'<span class="warn">{escape(note)}</span>' if note else ""])
@@ -964,11 +973,20 @@ def detail_rows(row, stamp=""):
 
     rights.append(("임차인 인수위험", risk_cell(parts["tenant"], bool(row.get("_위험임차인")), "risk")))
     rights.append(("기타 인수권리", risk_cell(parts["rights"], bool(row.get("_위험권리")), "rights")))
+    early = RISK_EARLY_RESIDENT in text(row.get("인수위험"))
+    if early:
+        rights.append(("전입 확인", f'<span class="risk">{RESIDENT_CHECK}</span>'
+                       '<div class="hint">확정일자는 최선순위보다 빠른데 전입일은 늦은 임차인이 있습니다. '
+                       '전입 전부터 살았다면 보증금을 떠안을 수 있습니다.</div>'))
     if text(row.get("인수위험")) == "권리 미확인(조회 실패)":
         rights.append(("조회", '<span class="risk">권리 미확인 (조회 실패)</span>'))
     deposit = row.get("인수보증금")
-    rights.append(("인수보증금", h(fmt_won(deposit)) if not is_missing(deposit) and float(deposit) > 0
-                   else ("-" if is_missing(deposit) else "0원")))
+    known = not is_missing(deposit) and float(deposit) > 0
+    if early:       # 확인된 금액이 있어도 그것이 전부가 아닐 수 있다
+        rights.append(("인수보증금", f'<span class="warn">{DEPOSIT_UNKNOWN}</span>'
+                       + (f' <span class="hint-in">(확인된 선순위 임차인 {h(fmt_won(deposit))})</span>' if known else "")))
+    else:
+        rights.append(("인수보증금", h(fmt_won(deposit)) if known else ("-" if is_missing(deposit) else "0원")))
     if court and not is_missing(row.get("선순위임차인수")):
         rights.append(("선순위 임차인", f"{int(float(row.get('선순위임차인수')))}명"))
     if text(row.get("등기최선순위일자")) and spec is None:

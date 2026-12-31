@@ -57,6 +57,9 @@ court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv �
                                        전입이 전세권 설정일과 같거나 (그 뒤라도) 보증금이 전입 없는 행(전세권
                                        등기)과 같은 점유자가 있을 때. 전세권이 매각으로 소멸해도 배당받지 못한
                                        보증금은 임차인 지위로 낙찰자에게 대항할 수 있다 (대법원 2010마900)
+        주의(전입 전 거주 의심)        확정일자는 최선순위보다 빠른데 전입일은 늦은 임차인이 있음. 전입을 뺐다가 다시
+                                       했거나 가족이 먼저 전입했으면 대항력이 더 빠를 수 있어 전입세대확인서로 봐야
+                                       한다. 떠안을지 확실하지 않아 보증금은 더하지 않고 '보증금 모름' 으로 둔다
         주의(최선순위 불명)            최선순위 날짜를 못 읽었는데 전입한 임차인이 있음
         인수권리 있음                  '매각으로 소멸되지 아니하는 것' 란이 채워져 있음
         법정지상권                     '매각에 따라 설정된 것으로 보는 지상권' 란이 채워져 있음
@@ -209,6 +212,7 @@ FLAG_RESIDENT = "주거점유자"
 RISK_LESSEE_UNKNOWN = "주의(임차인 정보 불명)"
 RISK_RESIDENT = "주의(주거점유자)"
 RISK_JEONSE_LESSEE = "주의(전세권 겸 임차인)"
+RISK_EARLY_RESIDENT = "주의(전입 전 거주 의심)"
 
 # 캐시 항목의 파서 버전. 파서가 남기는 내용이 바뀌면 올린다 (예전 항목은 PDF 를 다시 받는다).
 # '세대' 는 버전을 올리지 않고 더했다. 없으면 '어느 세대인지 모름' 이라 예전 항목도 그대로 쓸 수 있다.
@@ -432,6 +436,18 @@ def jeonse_lessees(occupants, senior_date, senior_right):
             and (o["전입"] == senior_date or (o["전입"] > senior_date and o["보증금"] in registered))]
 
 
+def early_residents(occupants, senior_date, senior_right):
+    """전입하기 전부터 살았던 것으로 의심되는 임차인 행: 확정일자 < 최선순위 < 전입일.
+
+    전세권 겸 임차인으로 이미 잡힌 행은 그 판정(보증금을 더한다)을 그대로 두고 여기 넣지 않는다.
+    """
+    if senior_date is None:
+        return []
+    holders = jeonse_lessees(occupants, senior_date, senior_right)
+    return [o for o in occupants if o.get("플래그") != FLAG_RESIDENT and o not in holders
+            and o["확정"] and o["전입"] and o["확정"] < senior_date < o["전입"]]
+
+
 def is_single_unit(row):
     """한 세대만 파는 물건인지 (물건명에 호수가 하나). 단독·다가구나 호수가 없는 물건은 여러 세대로 본다."""
     units = set(re.findall(r"(\d+)\s*호", str(row.get("물건명") or "")))
@@ -492,6 +508,8 @@ def judge_spec(occupants, senior_date, deadline, info, senior_right="", single_u
             amounts = {o["보증금"] for o in holders if o["보증금"]} or registered_deposits(lessees)
             counted = {o["보증금"] for o in lessees if o["전입"] and o["전입"] < senior_date}
             deposit_sum += sum(amounts - counted)
+        if early_residents(occupants, senior_date, senior_right):
+            risks.append(RISK_EARLY_RESIDENT)       # 보증금은 더하지 않는다 (deposit_unknown)
 
     if any(o.get("플래그") == FLAG_LESSEE_UNKNOWN for o in occupants):
         risks.append(RISK_LESSEE_UNKNOWN)
@@ -956,7 +974,8 @@ def cache_text(cache):
 
 RISK_LABELS = {
     "선순위임차인 인수", "주의(선순위임차인 배당요구)", "주의(최선순위 불명)", "인수권리 있음", "법정지상권",
-    "주의(명세서 비고)", RISK_LESSEE_UNKNOWN, RISK_RESIDENT, RISK_JEONSE_LESSEE, "주의(현황조사 전입)", RISK_FAILED,
+    "주의(명세서 비고)", RISK_LESSEE_UNKNOWN, RISK_RESIDENT, RISK_JEONSE_LESSEE, RISK_EARLY_RESIDENT,
+    "주의(현황조사 전입)", RISK_FAILED,
 }
 LEGACY_RISK_RE = re.compile(r"물건비고: (?:" + "|".join(INHERIT_RISK_WORDS) + r")(?: (?:"
                             + "|".join(INHERIT_RISK_WORDS) + r"))*")
@@ -1050,8 +1069,13 @@ DEPOSIT_WARN_RE = re.compile(r"\s*🔴 (?:감정가초과매입\([\d.]+배\)|인
 
 
 def deposit_unknown(row):
-    """보증금을 모르는 물건인지: (인수위험 있음 또는 선순위임차인수 ≥ 1) 이고 인수보증금이 0 또는 빈칸."""
+    """보증금을 모르는 물건인지: (인수위험 있음 또는 선순위임차인수 ≥ 1) 이고 인수보증금이 0 또는 빈칸.
+
+    '전입 전 거주 의심' 이 있으면 다른 임차인의 인수보증금이 있어도 모르는 것으로 본다 (그 금액이 전부가 아닐 수 있다).
+    """
     risk = str(row.get("인수위험") if not pd.isna(row.get("인수위험")) else "").strip()
+    if RISK_EARLY_RESIDENT in risk:
+        return True
     seniors = pd.to_numeric(row.get("선순위임차인수"), errors="coerce")
     deposit = pd.to_numeric(row.get("인수보증금"), errors="coerce")
     has_tenant_risk = bool(risk) or (not pd.isna(seniors) and seniors >= 1)
