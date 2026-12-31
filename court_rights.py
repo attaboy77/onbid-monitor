@@ -44,6 +44,9 @@ court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv �
                       한 점유자가 출처(등기·현황조사·권리신고)별로 여러 행이면 전입은 가장 빠른 값,
                       확정은 가장 늦은 값, 보증금은 가장 큰 값, 배당요구는 가장 빠른 값으로 합친다
     인수보증금        선순위 임차인 보증금 합계. 온비드(onbid_add_metrics.py)와 같은 기준이다.
+                      한 임대차가 임차권등기 행과 권리신고 행(임차인·보증기관)으로 따로 적혀 두세 번 나오므로,
+                      전입일과 보증금이 모두 같으면 한 번만 센다 (선순위임차인수도 같다). 다가구처럼 여러 세대가
+                      든 물건은 점유부분이 같은 세대로 확인될 때만 그렇게 하고, 모르면 따로 센다 (same_lease)
                       아래 '전세권 겸 임차인' 의 보증금도 더한다 (같은 금액이 여러 행이면 한 번만)
     인수위험          아래에 해당하는 것을 ' / ' 로 잇는다. 비어 있으면 명세서상 인수 요인을 못 찾은 것
         선순위임차인 인수              선순위 임차인이 배당요구를 안 했거나 종기 뒤에 했거나,
@@ -208,6 +211,7 @@ RISK_RESIDENT = "주의(주거점유자)"
 RISK_JEONSE_LESSEE = "주의(전세권 겸 임차인)"
 
 # 캐시 항목의 파서 버전. 파서가 남기는 내용이 바뀌면 올린다 (예전 항목은 PDF 를 다시 받는다).
+# '세대' 는 버전을 올리지 않고 더했다. 없으면 '어느 세대인지 모름' 이라 예전 항목도 그대로 쓸 수 있다.
 PARSER_VERSION = 2
 
 SPEC = "명세서"
@@ -301,6 +305,21 @@ def unit_no(text):
     return "".join(re.findall(r"\d+", squash(text)))
 
 
+def unit_key(text):
+    """점유부분 → 같은 세대인지 견줄 열쇠. 어느 세대인지 알 수 없으면 ''.
+
+    '제3층제303호전부'·'303호' → '303', '비01호'·'B01호'·'지하층1호' → '비1', '2층전부'·'2층전체' → '2층'.
+    '전부'·'미상'·'2층'·'2층13㎡' 는 어느 세대인지 알 수 없다 (2층에 여러 세대가 있을 수 있다).
+    """
+    t = squash(text)
+    base = "비" if re.search(r"지하|지층|[비Bb]\d", t) else ""
+    units = {int(n) for n in re.findall(r"(\d+)호", t)}
+    if units:
+        return f"{base}{units.pop()}" if len(units) == 1 else ""
+    m = re.fullmatch(r"제?(?:지하)?(\d*)층(?:전부|전체)", t)
+    return f"{base}{m.group(1)}층" if m else ""
+
+
 def parse_spec_pdf(pdf_bytes):
     """명세서 PDF 의 점유자 표를 점유자 단위 dict 목록으로. 표를 못 찾으면 None.
 
@@ -344,12 +363,13 @@ def parse_spec_pdf(pdf_bytes):
             or (unit and prev_unit and unit != prev_unit)
         )
         if new:
-            occupants.append({"titles": [], "move_in": [], "fixed": [], "deposit": [], "dividend": []})
+            occupants.append({"titles": [], "move_in": [], "fixed": [], "deposit": [], "dividend": [], "units": set()})
             prev_unit = ""
         prev_rank = rank if rank is not None else prev_rank
         prev_unit = unit or prev_unit
         occ = occupants[-1]
         occ["titles"].append(squash(cell.get("title")))
+        occ["units"] |= {unit_key(cell.get("part"))} - {""}
         occ["move_in"] += parse_dates(cell.get("move_in"))
         fixed = parse_dates(cell.get("fixed"))
         if fixed:
@@ -359,7 +379,7 @@ def parse_spec_pdf(pdf_bytes):
             occ["deposit"].append(amount)
         occ["dividend"] += parse_dates(cell.get("dividend"))
 
-    result = []
+    result, seen_units = [], []
     for occ in occupants:
         values = {
             "전입": min(occ["move_in"]) if occ["move_in"] else None,
@@ -367,6 +387,12 @@ def parse_spec_pdf(pdf_bytes):
             "보증금": max(occ["deposit"]) if occ["deposit"] else None,
             "배당요구": min(occ["dividend"]) if occ["dividend"] else None,
         }
+        # 세대: 이 명세서 안에서 같은 세대끼리 같은 번호 (호수는 남기지 않는다). 모르면 넣지 않는다
+        if len(occ["units"]) == 1:
+            unit = next(iter(occ["units"]))
+            if unit not in seen_units:
+                seen_units.append(unit)
+            values["세대"] = seen_units.index(unit) + 1
         # 판정만 할 수 없는 두 경우는 표시(플래그)를 달아 남긴다. 점유자 칸 값은 여전히 읽지 않는다.
         if any(RESIDENT_TITLE in t for t in occ["titles"]):
             result.append({**values, "플래그": FLAG_RESIDENT})
@@ -406,13 +432,34 @@ def jeonse_lessees(occupants, senior_date, senior_right):
             and (o["전입"] == senior_date or (o["전입"] > senior_date and o["보증금"] in registered))]
 
 
-def judge_spec(occupants, senior_date, deadline, info, senior_right=""):
+def is_single_unit(row):
+    """한 세대만 파는 물건인지 (물건명에 호수가 하나). 단독·다가구나 호수가 없는 물건은 여러 세대로 본다."""
+    units = set(re.findall(r"(\d+)\s*호", str(row.get("물건명") or "")))
+    return len(units) == 1 and not re.search(r"단독|다가구", str(row.get("용도") or ""))
+
+
+def same_lease(a, b, single_unit):
+    """두 점유자 행이 같은 임대차인지. 이름은 읽지 않으므로 전입일·보증금·세대로만 본다.
+
+    세대를 둘 다 알면 같아야 하고, 모르면 한 세대짜리 물건일 때만 같다고 본다. 보증금을 모르는 행은 합치지 않는다.
+    """
+    if not a["보증금"] or (a["전입"], a["보증금"]) != (b["전입"], b["보증금"]):
+        return False
+    if a.get("세대") and b.get("세대"):
+        return a["세대"] == b["세대"]
+    return single_unit
+
+
+def judge_spec(occupants, senior_date, deadline, info, senior_right="", single_unit=False):
     """명세서 점유자 목록 + 머리 항목으로 (인수위험, 인수보증금, 선순위임차인수).
 
     senior_right 는 '최선순위 설정' 란의 글. 전세권인지 볼 때만 쓴다.
+    single_unit 은 한 세대만 파는 물건인지 (is_single_unit). 되풀이된 행을 한 번만 셀 때 쓴다.
+    인수위험은 되풀이된 행까지 모두 보고 정한다.
     """
     risks = []
     deposit_sum, senior_n = 0, 0
+    leases = []
     # 주거점유자는 임차인인지 알 수 없어 선순위 판정에 넣지 않고 아래에서 주의만 단다.
     lessees = [o for o in occupants if o.get("플래그") != FLAG_RESIDENT]
     if senior_date is None:
@@ -423,8 +470,10 @@ def judge_spec(occupants, senior_date, deadline, info, senior_right=""):
         for o in lessees:
             if o["전입"] is None or o["전입"] >= senior_date:
                 continue
-            senior_n += 1
-            deposit_sum += o["보증금"] or 0
+            if not any(same_lease(o, seen, single_unit) for seen in leases):
+                leases.append(o)
+                senior_n += 1
+                deposit_sum += o["보증금"] or 0
             claimed = o["배당요구"] is not None and (deadline is None or o["배당요구"] <= deadline)
             fixed_first = o["확정"] is not None and o["확정"] < senior_date
             if claimed and fixed_first:
@@ -834,13 +883,13 @@ def has_occupants(cache, spec):
     return bool(key) and cache.get(key, {}).get("v") == PARSER_VERSION
 
 
-def judge_cached(spec, cache, stamp):
-    """명세서 요약 + 캐시에 있는 점유자 표로 판정 (조회 없음)."""
+def judge_cached(row, spec, cache, stamp):
+    """명세서 요약 + 캐시에 있는 점유자 표로 판정 (조회 없음). row 는 CSV 의 물건 행."""
     entry = cache[spec_key(spec)]
     entry["used"] = stamp
     info = {"ndstrcRghCtt": spec["인수권리"], "sprfcExstcDts": spec["지상권"], "gdsSpcfcRmk": spec["비고"]}
     risk, deposit, n = judge_spec(entry["점유자"], spec.get("최선순위일자"), spec.get("배당요구종기"), info,
-                                  spec.get("최선순위"))
+                                  spec.get("최선순위"), is_single_unit(row))
     return {**spec_columns(spec), "권리확인": SPEC, "인수위험": risk, "인수보증금": deposit, "선순위임차인수": n}
 
 
@@ -852,7 +901,7 @@ def judge_offline(row, cache, stamp, details):
     """
     spec = (details.get(item_key(row)) or {}).get("spec")
     if has_occupants(cache, spec):
-        return judge_cached(spec, cache, stamp)
+        return judge_cached(row, spec, cache, stamp)
     return {"권리확인": FAILED, "인수위험": RISK_FAILED}
 
 
@@ -879,7 +928,7 @@ def check_item(client, row, cache, stamp, details):
             raise RuntimeError("명세서에서 점유자 표를 찾지 못함")
         cache[spec_key(spec)] = {"점유자": occupants, "v": PARSER_VERSION}
         time.sleep(0.5)
-    return judge_cached(spec, cache, stamp)
+    return judge_cached(row, spec, cache, stamp)
 
 
 # ---------------------------------------------------------------------------
@@ -919,7 +968,7 @@ OUTPUT_FORMATS = {
     "명세서작성일": NUMBER_RE,
     "배분요구종기": re.compile(r"\d{4}/\d{2}/\d{2}"),
 }
-OCCUPANT_KEYS = {"전입", "확정", "보증금", "배당요구"}
+OCCUPANT_KEYS = {"전입", "확정", "보증금", "배당요구", "세대"}
 FLAGS = {FLAG_LESSEE_UNKNOWN, FLAG_RESIDENT}
 
 
@@ -1120,7 +1169,7 @@ def process(path, client, cache, details, stamp, rank_col, budget):
             continue            # 명세서 작성 전이거나 아직 조회 안 함 → 미조회 그대로
         try:
             if has_occupants(cache, spec):
-                result = judge_cached(spec, cache, stamp)
+                result = judge_cached(row, spec, cache, stamp)
                 cached += 1
             elif client is None:
                 result = judge_offline(row, cache, stamp, details)      # 접속 실패 + 캐시 없음 → 조회실패
