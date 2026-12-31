@@ -266,9 +266,44 @@ OUTPUT_NAME_RES = (
     re.compile(r"(?<![가-힣])([가-힣]{3})(?=[이가]\s[^\n]{0,80}?유치권)"),
 )
 
+# 등기 권리에 딸려 나오는 이름. 명세서 '최선순위 설정' 란의 '압류(홍길동에 대하여)' 처럼 사람 말이 앞뒤에 없어
+# 위 규칙들이 놓친다. 날짜와 권리 이름은 건드리지 않는다.
+_RIGHT = (r"(?:가?압류|가처분|근?저당권?(?:설정)?|전세권(?:설정)?|(?:주택|상가건물)?임차권(?:등기)?|가등기"
+          r"|(?:강제|임의)?경매(?:개시결정)?|개시결정)")
+_ABOUT = r"\s*에\s*(?:대하여|대해|대한|관하여|관한)"
+# '압류(…)' 의 괄호 안. 쉼표·및·와/과로 이어진 칸마다 본다: '홍길동에 대하여' '홍길동' '홍길동, 김철수에 대하여' '홍길동 외 2명'
+RIGHT_PAREN_RE = re.compile(_RIGHT + r"\s*[(（\[]([^()（）\[\]]{1,120})")
+PAREN_NAME_RE = re.compile(r"(?:^|[,，、·/]|및|[와과]\s)\s*([가-힣]{2,4}?)"
+                           r"(?=" + _ABOUT + r"|\s*(?:$|[,，、·/]|및|외\s*\d)|[와과]\s)")
+RIGHT_NAME_RES = (
+    # '압류 홍길동에 대하여'
+    re.compile(_RIGHT + r"\s+([가-힣]{2,4})(?=" + _ABOUT + r")"),
+    # '홍길동에 대하여 압류' '홍길동에 대하여 2024.1.15. 압류'
+    re.compile(r"(?<![가-힣])([가-힣]{2,4})(?=" + _ABOUT + r"[\s\d.\-년월일자]*" + _RIGHT + r")"),
+)
+# 위 자리에 오는, 성씨 글자로 시작하는 일반 낱말. 앞 두 글자가 아니라 전체가 같을 때만 이름이 아니라고 본다
+# (앞 두 글자로 보면 '이용'·'정리' 로 시작하는 이름을 놓친다).
+RIGHT_TERMS = OUTPUT_STOPWORDS | EXACT_TERMS | {
+    "공유부분", "공유지분", "공동담보", "공장저당", "공장재단", "전체", "전세금", "임대료", "임차료", "임금", "지료",
+    "배당금", "공탁금", "공사대금", "유체동산", "목적물", "목적", "여부", "유무", "이용", "계약", "정리", "정비",
+    "설립", "지원", "부속건물", "부합물", "기계기구", "경계벽", "도로", "추가", "이전", "이전등기",
+    "조세", "조세채권", "주민세", "고용보험",
+    # 압류권자로 적히는 구청 (성씨 글자로 시작하는 것)
+    "강남구", "강동구", "강북구", "강서구", "구로구", "금천구", "노원구", "도봉구", "마포구", "서초구", "성동구",
+    "성북구", "송파구", "양천구", "용산구", "은평구", "고양시",
+}
+
+
+def _right_name_spans(text):
+    spans = [m.span(1) for rx in RIGHT_NAME_RES for m in rx.finditer(text)]
+    for box in RIGHT_PAREN_RE.finditer(text):
+        spans += [(box.start(1) + m.start(1), box.start(1) + m.end(1)) for m in PAREN_NAME_RE.finditer(box.group(1))]
+    return sorted({(a, b) for a, b in spans if text[a] in SURNAMES and text[a:b] not in RIGHT_TERMS})
+
+
 def mask_names_output(text):
     """자유 기재란의 이름처럼 보이는 부분을 '○○○' 로 바꾼다.
-    mask_names_strict + 위 규칙 5개. 글이 아니면 그대로 돌려준다.
+    mask_names_strict + 위 규칙들 (OUTPUT_NAME_RES, RIGHT_NAME_RES). 글이 아니면 그대로 돌려준다.
     실명 목록을 코드에 두지 않는다 (공개 저장소). 노출됐던 문장은 tests/test_name_guard_leaks.py 로 본다."""
     if not isinstance(text, str) or not text:
         return text
@@ -285,6 +320,8 @@ def mask_names_output(text):
                     spans += _list_followers(text, m.end(1), OUTPUT_STOPWORDS)
         for a, b in reversed(sorted(set(spans))):
             text = text[:a] + MASK + text[b:]
+    for a, b in reversed(_right_name_spans(text)):
+        text = text[:a] + MASK + text[b:]
     return text
 
 

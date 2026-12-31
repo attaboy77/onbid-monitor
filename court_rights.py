@@ -704,6 +704,14 @@ def validate_detail_cache(cache):
 
 
 def detail_cache_text(cache):
+    """저장할 글. 자유 기재란은 받을 때(free_text) 가렸지만 저장 직전에 한 번 더 가린다.
+
+    가림 규칙을 넓힌 뒤에도 예전에 받아 둔 글이 옛 규칙으로 가려진 채 남지 않게 한다.
+    """
+    for entry in cache.values():
+        spec = entry.get("spec") if isinstance(entry, dict) else None
+        if isinstance(spec, dict):
+            spec.update({k: mask_names_output(spec[k]) for k in SPEC_TEXT_KEYS if k in spec})
     return json.dumps(cache, ensure_ascii=False, indent=1, sort_keys=True)
 
 

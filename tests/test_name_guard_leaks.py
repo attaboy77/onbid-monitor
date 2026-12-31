@@ -7,11 +7,16 @@
 
     python -m pytest tests/test_name_guard_leaks.py     또는     python tests/test_name_guard_leaks.py
 """
+import json
 import pathlib
 import sys
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import build_site  # noqa: E402
+import court_rights  # noqa: E402
 import name_guard  # noqa: E402
 
 CASES = pathlib.Path(__file__).with_name("leaked_names.local.txt")
@@ -44,7 +49,6 @@ def check():
 
 
 def test_leaked_sentences_masked_by_rules():
-    import pytest
     n, missed = check()
     if n == 0:
         pytest.skip("tests/leaked_names.local.txt 없음")
@@ -71,6 +75,55 @@ def test_keep_sentences_unchanged():
     assert n > 0
     assert not changed, "가려지면 안 되는데 바뀐 문장:\n" + NL.join(
         f"  {t}\n  → {name_guard.mask_names_output(t)}" for t in changed)
+
+
+# 등기 권리에 딸린 이름. 이름은 지어낸 것이다. {} 자리만 가려지고 날짜·권리 이름은 남아야 한다.
+RIGHT_NAMES = [
+    "1. 2025.11.21.압류({}에 대하여)\n2. 2025.12.03.압류({}에 대하여)",
+    "2025. 11. 21. 압류 ( {} 에 대하여 )",
+    "2024.1.15. 가압류({}에 대한)",
+    "2024.1.15. 근저당권({}에 관하여)",
+    "2024.1.15. 압류 {}에 대하여",
+    "{}에 대하여 2024.1.15. 압류, {}에 대하여 압류",
+    "2024.1.15. 강제경매개시결정({})",
+    "2024.1.15. 압류({}, {}에 대하여)",
+    "2024.1.15. 압류({} 및 {}에 대하여)",
+    "2024.1.15. 압류({}과 {}에 대하여)",
+    "2024.1.15. 압류(토지, {}에 대하여)",
+    "2024.1.15. 압류({} 외 2명)",
+    "토지: 2024.1.15. 가압류({}에 대하여) 건물: 2023.2.1. 근저당권",
+]
+
+
+@pytest.mark.parametrize("template", RIGHT_NAMES)
+@pytest.mark.parametrize("name", ["홍길동", "김철수", "이상민", "정리나", "이용수", "허준", "남궁민수"])
+def test_names_after_registered_rights_are_masked(template, name):
+    text = template.format(*[name] * template.count("{}"))
+    want = template.format(*[name_guard.MASK] * template.count("{}"))
+    masked = name_guard.mask_names_output(text)
+    assert masked == want
+    assert name_guard.find_names_output(text) and name_guard.mask_names_output(masked) == masked
+
+
+LEAK = "1. 2025.11.21.압류(홍길동에 대하여)\n2. 2025.12.03.압류(김철수에 대하여)"
+CLEAN = LEAK.replace("홍길동", name_guard.MASK).replace("김철수", name_guard.MASK)
+
+
+def test_senior_right_is_masked_when_received_and_when_saved():
+    """최선순위 칸: 상세 응답을 받을 때, 그리고 캐시를 저장하기 직전 (옛 규칙으로 저장된 글도 다시 가린다)."""
+    got = court_rights.spec_summary({"dspslGdsDxdyInfo": {"tprtyRnkHypthcStngDts": LEAK}})
+    assert got["최선순위"] == CLEAN and got["최선순위일자"] == 20251203
+    old = {"가나지원|2026타경1|1": {"spec": {**got, "최선순위": LEAK, "비고": LEAK}}}
+    assert court_rights.validate_detail_cache(json.loads(json.dumps(old)))          # 커밋 전 검사도 잡는다
+    saved = json.loads(court_rights.detail_cache_text(old))["가나지원|2026타경1|1"]["spec"]
+    assert saved["최선순위"] == saved["비고"] == CLEAN
+
+
+def test_senior_right_is_masked_on_page():
+    """저장된 글이 어떻든 상세 페이지에 쓰기 직전에 가린다."""
+    page = dict(build_site.spec_rows({"최선순위": LEAK}))["최선순위 설정"]
+    assert "홍길동" not in page and "김철수" not in page
+    assert "2025.11.21.압류(○○○에 대하여)" in page and "2025.12.03.압류(○○○에 대하여)" in page
 
 
 if __name__ == "__main__":
