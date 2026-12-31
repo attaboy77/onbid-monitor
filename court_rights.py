@@ -43,12 +43,17 @@ court_collect.py 가 만든 data/court_{commercial,residential}_YYYY-MM-DD.csv �
     선순위 임차인     권원이 임차인·임차권자·전세 이고 전입(사업자등록)일자가 등기최선순위일자보다 빠른 점유자.
                       한 점유자가 출처(등기·현황조사·권리신고)별로 여러 행이면 전입은 가장 빠른 값,
                       확정은 가장 늦은 값, 보증금은 가장 큰 값, 배당요구는 가장 빠른 값으로 합친다
-    인수보증금        선순위 임차인 보증금 합계. 온비드(onbid_add_metrics.py)와 같은 기준이다
+    인수보증금        선순위 임차인 보증금 합계. 온비드(onbid_add_metrics.py)와 같은 기준이다.
+                      아래 '전세권 겸 임차인' 의 보증금도 더한다 (같은 금액이 여러 행이면 한 번만)
     인수위험          아래에 해당하는 것을 ' / ' 로 잇는다. 비어 있으면 명세서상 인수 요인을 못 찾은 것
         선순위임차인 인수              선순위 임차인이 배당요구를 안 했거나 종기 뒤에 했거나,
                                        확정일자가 없거나 최선순위보다 늦어 보증금 잔액이 남을 수 있음
         주의(선순위임차인 배당요구)    선순위 임차인이 종기 안에 배당요구했고 확정일자도 최선순위보다 빠름
                                        (대개 전액 배당되지만 매각가가 낮으면 잔액 인수)
+        주의(전세권 겸 임차인)         최선순위가 전세권인데 그 전세권자가 임차인을 겸하는 것으로 의심됨.
+                                       전입이 전세권 설정일과 같거나 (그 뒤라도) 보증금이 전입 없는 행(전세권
+                                       등기)과 같은 점유자가 있을 때. 전세권이 매각으로 소멸해도 배당받지 못한
+                                       보증금은 임차인 지위로 낙찰자에게 대항할 수 있다 (대법원 2010마900)
         주의(최선순위 불명)            최선순위 날짜를 못 읽었는데 전입한 임차인이 있음
         인수권리 있음                  '매각으로 소멸되지 아니하는 것' 란이 채워져 있음
         법정지상권                     '매각에 따라 설정된 것으로 보는 지상권' 란이 채워져 있음
@@ -200,6 +205,7 @@ FLAG_LESSEE_UNKNOWN = "임차인정보불명"
 FLAG_RESIDENT = "주거점유자"
 RISK_LESSEE_UNKNOWN = "주의(임차인 정보 불명)"
 RISK_RESIDENT = "주의(주거점유자)"
+RISK_JEONSE_LESSEE = "주의(전세권 겸 임차인)"
 
 # 캐시 항목의 파서 버전. 파서가 남기는 내용이 바뀌면 올린다 (예전 항목은 PDF 를 다시 받는다).
 PARSER_VERSION = 2
@@ -380,8 +386,31 @@ def parse_spec_pdf(pdf_bytes):
 # 판정
 # ---------------------------------------------------------------------------
 
-def judge_spec(occupants, senior_date, deadline, info):
-    """명세서 점유자 목록 + 머리 항목으로 (인수위험, 인수보증금, 선순위임차인수)."""
+def registered_deposits(occupants):
+    """전입 없이 보증금만 있는 행의 금액들. 최선순위가 전세권이면 전세권 등기(또는 전세권자의 신고) 행으로 본다."""
+    return {o["보증금"] for o in occupants if not o["전입"] and o["보증금"] and not o.get("플래그")}
+
+
+def jeonse_lessees(occupants, senior_date, senior_right):
+    """최선순위 전세권자가 임차인을 겸하는 것으로 의심되는 점유자 행. 최선순위가 전세권이 아니면 [].
+
+    이름은 읽지 않으므로 같은 사람인지는 날짜와 금액으로만 본다.
+        - 전입일이 전세권 설정일과 같다
+        - 전입일이 그 뒤지만 보증금이 전입 없는 행(전세권 등기)과 같다
+    전입이 설정일보다 빠른 점유자는 이미 선순위 임차인이라 넣지 않는다.
+    """
+    if senior_date is None or "전세권" not in squash(senior_right):
+        return []
+    registered = registered_deposits(occupants)
+    return [o for o in occupants if o.get("플래그") != FLAG_RESIDENT and o["전입"]
+            and (o["전입"] == senior_date or (o["전입"] > senior_date and o["보증금"] in registered))]
+
+
+def judge_spec(occupants, senior_date, deadline, info, senior_right=""):
+    """명세서 점유자 목록 + 머리 항목으로 (인수위험, 인수보증금, 선순위임차인수).
+
+    senior_right 는 '최선순위 설정' 란의 글. 전세권인지 볼 때만 쓴다.
+    """
     risks = []
     deposit_sum, senior_n = 0, 0
     # 주거점유자는 임차인인지 알 수 없어 선순위 판정에 넣지 않고 아래에서 주의만 단다.
@@ -406,6 +435,14 @@ def judge_spec(occupants, senior_date, deadline, info):
             risks.append("선순위임차인 인수")
         elif caution:
             risks.append("주의(선순위임차인 배당요구)")
+        holders = jeonse_lessees(occupants, senior_date, senior_right)
+        if holders:
+            risks.append(RISK_JEONSE_LESSEE)
+            # 한 보증금이 전세권 등기·현황조사·권리신고 행에 되풀이되므로 금액이 같으면 한 번만 센다.
+            # 의심되는 행에 금액이 없으면 전입 없는 행(전세권 등기)의 금액을 쓴다.
+            amounts = {o["보증금"] for o in holders if o["보증금"]} or registered_deposits(lessees)
+            counted = {o["보증금"] for o in lessees if o["전입"] and o["전입"] < senior_date}
+            deposit_sum += sum(amounts - counted)
 
     if any(o.get("플래그") == FLAG_LESSEE_UNKNOWN for o in occupants):
         risks.append(RISK_LESSEE_UNKNOWN)
@@ -794,7 +831,8 @@ def judge_cached(spec, cache, stamp):
     entry = cache[spec_key(spec)]
     entry["used"] = stamp
     info = {"ndstrcRghCtt": spec["인수권리"], "sprfcExstcDts": spec["지상권"], "gdsSpcfcRmk": spec["비고"]}
-    risk, deposit, n = judge_spec(entry["점유자"], spec.get("최선순위일자"), spec.get("배당요구종기"), info)
+    risk, deposit, n = judge_spec(entry["점유자"], spec.get("최선순위일자"), spec.get("배당요구종기"), info,
+                                  spec.get("최선순위"))
     return {**spec_columns(spec), "권리확인": SPEC, "인수위험": risk, "인수보증금": deposit, "선순위임차인수": n}
 
 
@@ -861,7 +899,7 @@ def cache_text(cache):
 
 RISK_LABELS = {
     "선순위임차인 인수", "주의(선순위임차인 배당요구)", "주의(최선순위 불명)", "인수권리 있음", "법정지상권",
-    "주의(명세서 비고)", RISK_LESSEE_UNKNOWN, RISK_RESIDENT, "주의(현황조사 전입)", RISK_FAILED,
+    "주의(명세서 비고)", RISK_LESSEE_UNKNOWN, RISK_RESIDENT, RISK_JEONSE_LESSEE, "주의(현황조사 전입)", RISK_FAILED,
 }
 LEGACY_RISK_RE = re.compile(r"물건비고: (?:" + "|".join(INHERIT_RISK_WORDS) + r")(?: (?:"
                             + "|".join(INHERIT_RISK_WORDS) + r"))*")

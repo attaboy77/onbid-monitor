@@ -57,7 +57,7 @@ from pnu import bjd_codes, eum_pnu  # noqa: F401  (tests 가 build_site.eum_pnu 
 from court_collect import building_rows
 from court_rights import (
     CACHE_PATH as RIGHTS_CACHE_PATH, DETAIL_CACHE_PATH, DXDY_KIND_NAMES, DXDY_RESULT_NAMES, DXDY_SALE, DXDY_SOLD,
-    DXDY_UNPAID, DEPOSIT_UNKNOWN, DEPOSIT_UNKNOWN_WARN, OVER_APPRAISAL_WARN, item_key, spec_key,
+    DXDY_UNPAID, DEPOSIT_UNKNOWN, DEPOSIT_UNKNOWN_WARN, OVER_APPRAISAL_WARN, item_key, jeonse_lessees, spec_key,
 )
 LIST_HIDDEN_WARNINGS = (OVER_APPRAISAL_WARN, DEPOSIT_UNKNOWN_WARN)
 from onbid_telegram import (
@@ -618,10 +618,13 @@ def tenant_section(spec, occupants):
     if not occupants:
         return '<p>명세서상 조사된 임차인이 없습니다.</p>'
     flags = {"주거점유자": "주거점유자 (임차인 여부 불명)", "임차인정보불명": "임차인 정보 불명"}
+    holders = jeonse_lessees(occupants, senior, spec.get("최선순위"))
     body = []
     for o in sorted(occupants, key=lambda o: o.get("전입") or 99999999):
         move_in = o.get("전입")
-        if senior is None or move_in is None:
+        if o in holders:        # 전입이 최선순위보다 늦어도 '없음' 이라고 하면 안 된다
+            power = '<span class="risk">주의 (전세권 겸 임차인 의심)</span>'
+        elif senior is None or move_in is None:
             power = '<span class="warn">판단 불가</span>'
         elif move_in < senior:
             power = '<span class="risk">있음</span>'
