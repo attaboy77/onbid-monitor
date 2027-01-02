@@ -619,6 +619,11 @@ def group_items(raw_rows, category):
             "배분요구종기": "",         # 목록 응답에는 없다 (사건 상세 조회 필요)
             "상태": "진행" if main.get("mulJinYn") == "Y" else f"상태코드 {main.get('mulStatcd')}",
             "PNU": make_pnu(main),
+            # 목록 응답의 좌표 (KATEC, m). 상가가 부동산원 상권 안에 있는지 보는 데 쓴다 (shop_rent.py).
+            # 좌표수준이 1 이 아니면 대략의 위치다 (새로 지은 지번 등).
+            "좌표X": main.get("xCordi") or "",
+            "좌표Y": main.get("yCordi") or "",
+            "좌표수준": main.get("cordiLvl") or "",
             "최종수정": "",
             "온비드링크": "",
             # --- 경매 전용 ---

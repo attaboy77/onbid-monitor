@@ -39,6 +39,7 @@ import json
 import re
 import shutil
 import sys
+from collections import Counter
 from html import escape
 from pathlib import Path
 from urllib.parse import quote
@@ -47,6 +48,7 @@ import pandas as pd
 
 import bldg_register
 import rent_market
+import shop_rent
 from onbid_collect2 import ASSUMED_WIN_RATE, MIN_PRICE_CAP, MIN_PRICE_MARKUP
 import aee_match
 import court_aee
@@ -177,7 +179,80 @@ def to_record(row):
         "hold": str(row.get("_보류") or ""),   # 계산 보류 사유 (onbid_telegram.hold_reasons)
         "thumb": (row.get("_사진") or {}).get("thumb", ""),
         **rent_record(row),
+        **shop_record(row),
     }
+
+
+NO_DEPOSIT = "보증금 미포함"
+
+
+def shop_deposit(row):
+    """(인수보증금 문구, 확인된 '없음' 인가). 인수보증금 칸의 0 은 '없음' 일 수도 '모름' 일 수도 있어 주택과 같은 기준으로 가른다.
+
+    2027-01-02 경매 상가 256건: 있음 41 · 모름 29 · 없음 확인 174 · 명세서 미확인 12.
+    """
+    hold, deposit = rent_market.hold_reason(row), rent_market.deposit_of(row)
+    bid = num(row.get("가정낙찰가"))
+    if deposit and not bid:
+        return f"인수보증금 {fmt_price(deposit)}", False
+    words = deposit_text({"인수보증금": deposit or None, "보증금배수": deposit / bid if deposit else None, "보류사유": hold})
+    if deposit and hold == rent_market.HOLD_UNKNOWN:
+        words += " + 더 있는지 모름"
+    clear = not deposit and not hold
+    return words + (" (확인)" if clear else ""), clear
+
+
+def shop_record(row):
+    """목록의 '상권 참고' 칸 (상가만). shop 은 정렬용 숫자, 값을 못 내면 None 이라 늘 뒤로 간다."""
+    ref = row.get("_상권")
+    if ref is None:
+        return {"shop": None}
+    words, clear = shop_deposit(row)
+    return {**shop_value(ref), "shopDep": words, "shopDepOk": clear}
+
+
+def shop_value(ref):
+    if ref["none"]:
+        return {"shop": None, "shopNone": ref["none"], "shopName": ref["district"]["상권"] if ref["district"] else ""}
+    return {"shop": round(ref["diff"] * 100), "shopName": ref["district"]["상권"], "shopT": shop_rent.diff_text(ref["diff"]),
+            "shopEst": ref["estimated"]}
+
+
+def shop_section(row, stats):
+    """상세 페이지 상권 임대료 참고: [(제목, html)]. 상가가 아니면 None. 충족·미달은 적지 않는다."""
+    ref = row.get("_상권")
+    if ref is None:
+        return None
+    h = escape
+    d = ref["district"]
+    words, clear = shop_deposit(row)
+    hold = text(rent_market.hold_reason(row))
+    deposit = ("인수보증금", f'<strong class="{"" if clear else "warn"}">{h(words.removeprefix("인수보증금 "))}</strong>'
+               + (f'<div class="hint">{h(HOLD_NOTES[hold].replace("판정을 보류합니다", "비교값을 그대로 믿으면 안 됩니다"))}</div>' if hold else
+                  '<div class="hint">낙찰가와 별도로 떠안는 돈입니다. 위 비교에는 들어 있지 않아 실제 부담은 더 큽니다.</div>' if not clear else ""))
+    source = ("출처", f'{h(stats["출처"])}, {h(stats["분기"])}'
+              '<div class="hint">상권 전체의 평균이며 이 물건의 시세가 아닙니다. 실제 계약 금액이 아니라 거래 가능한 임대료 추정치입니다. '
+              '충족·미달을 판정하지 않고 순위에도 쓰지 않습니다.</div>')
+    where = [("상권", f'{h(d["상권"])} <span class="hint-in">(표본 {d["표본호수"]:,}호, 모든 층을 합친 수)</span>')] if d else []
+    if ref["none"]:
+        return [("참고값", f'<strong>{h(ref["none"])}</strong><div class="hint">{h(shop_rent.NOTES[ref["none"]])}</div>'), deposit, *where, source]
+    est = ""
+    if ref["estimated"]:
+        est = (f' <span class="warn">{shop_rent.ESTIMATED}</span><div class="hint">이 호의 공용면적을 대장에서 찾지 못해 추정한 배율입니다. '
+               '실제와 다르면 상권 평균 임대료도 같은 비율로 달라집니다.</div>')
+    basement = '<div class="hint">지하 2층 이하도 지하1층 통계를 씁니다.</div>' if ref["floor"] == "지하1층" else ""
+    return [
+        ("필요월세와 비교", f'{h(d["상권"])} 상권 평균보다 <strong>{h(shop_rent.diff_text(ref["diff"]))}</strong>'
+         + f' <span class="warn">{NO_DEPOSIT}</span>'
+         + (f' <span class="warn">· {shop_rent.ESTIMATED}</span>' if ref["estimated"] else "")
+         + '<div class="hint">낙찰가만으로 계산한 필요월세와 견준 값입니다. 인수보증금을 넣지 않았습니다.</div>'),
+        deposit,
+        *where,
+        ("부동산원 공표값", f'{h(ref["floor"])} ㎡당 월 {ref["unit"]:g}천원 <span class="hint-in">(전유+공용 면적 기준, 보증금을 월세로 환산)</span>{basement}'),
+        ("이 면적으로 계산", f'월 {ref["rent"] / 10_000:,.0f}만원 <span class="hint-in">(공표값 × 전유+공용 {ref["contract"]:,.1f}㎡, 이 사이트의 계산)</span>'),
+        ("면적 배율", f'전유의 {ref["ratio"]:.2f}배 <span class="hint-in">({h(ref["how"])})</span>{est}'),
+        source,
+    ]
 
 
 def rent_record(row):
@@ -428,14 +503,18 @@ def build_data(stamp):
     details, used = [], set()
     market, day = load_rent_match(stamp)
     data["rentNote"] = rent_note(stamp, day)
+    data["shopSource"] = f"{SHOP['출처']}, {SHOP['분기']}" if SHOP else ""
     for slug, title, rank_col, _ in SECTIONS:
         df = load_section(slug, stamp)
         records = []
+        shops = [r for _, r in df.iterrows()] if slug == "commercial" else []
+        buildings = shop_rent.building_ratios(shops, CACHES.get("bldg") or {})
         for _, r in ([] if df.empty else df.iterrows()):
             r = r.copy()
             r["_page"] = page_id(r, used)
             r["_사진"] = photo_set(r)
             r["_시세"] = rent_match_of(r, market) if slug == "residential" else None
+            r["_상권"] = shop_rent.reference(r, SHOP, CACHES.get("bldg") or {}, buildings) if slug == "commercial" else None
             records.append(to_record(r))
             details.append((r["_page"], title, r))
         data["sections"].append({
@@ -546,6 +625,7 @@ def load_json(path):
 
 # 경매 물건 상세용 캐시 (court_rights). main 에서 한 번 읽는다.
 CACHES = {"rights": {}, "detail": {}, "aee": {}, "bldg": {}}
+SHOP = shop_rent.load()     # 부동산원 상권 임대료·경계 (분기마다 손으로 갱신)
 
 
 def court_spec(row):
@@ -1053,6 +1133,9 @@ def detail_rows(row, stamp=""):
     market = rent_section(row)
     if market:
         tail.append(("월세 시세 (전월세 실거래)", market))
+    shop = shop_section(row, SHOP)
+    if shop:
+        tail.append(("상권 임대료 참고", shop))
     if court:
         sections = [("기본 정보", basic), ("가격·일정", price)]
         schedule = schedule_section(row, stamp)
@@ -1206,7 +1289,7 @@ def main():
 
     note += escape(data.pop("rentNote", ""))
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-    html = TEMPLATE.replace("__DATA__", payload).replace("__STAMP__", stamp).replace("__NOTE__", note)
+    html = TEMPLATE.replace("__NO_DEPOSIT__", NO_DEPOSIT).replace("__DATA__", payload).replace("__STAMP__", stamp).replace("__NOTE__", note)
 
     SITE_DIR.mkdir(exist_ok=True)
     (SITE_DIR / "index.html").write_text(html, encoding="utf-8")
@@ -1224,11 +1307,14 @@ def main():
     with_bldg = sum(1 for b in bldg if b)
     rents = [i for _, _, r in details if (i := rent_info(r.get("_시세")))]
     with_unit = sum(1 for b in bldg if b and b["unit"])
+    shop = Counter("면적 추정" if s.get("estimated") else s["none"] or "참고값" for _, _, r in details if (s := r.get("_상권")))
+    if rent_market.rate_stale(SHOP, stamp):
+        print(f"! 상권 임대료 자료가 없거나 오래됐습니다 ({SHOP.get('분기') or '없음'}). tools/make_shop_rent.py 로 새 분기를 만드세요.")
     print(f"{SITE_DIR / 'index.html'} 생성 ({stamp}: {counts}), 상세 페이지 {len(details)}개 "
           f"(사진 있는 물건 {with_photo} · 감정평가현황 있는 물건 {with_aee}, 맞는 요항표 못 찾음 {no_aee} · "
           f"건축물대장 있는 물건 {with_bldg}, 그중 호실 확정 {with_unit} · "
           f"월세 시세 있는 물건 {len(rents)}, 현금만으로는 미달 {sum(i['cash'] for i in rents)}, "
-          f"참고 {sum(i['full'] == RENT_REF for i in rents)})")
+          f"참고 {sum(i['full'] == RENT_REF for i in rents)} · 상권 {dict(shop)})")
 
 
 TEMPLATE = r"""<!doctype html>
@@ -1380,7 +1466,7 @@ tr.held td { color: var(--muted); }
     <input type="search" id="q" placeholder="지역·물건명·사건번호 검색">
     <select id="mobileSort" aria-label="정렬"></select>
   </div>
-  <div class="count"><span id="count"></span> · <span class="legend"><i></i>임차인 인수위험</span> · <span class="legend"><i class="r2"></i>기타 인수권리 (토지별도등기·유치권 등)</span> · <span class="warnN">미검증</span>: 명세서 작성 전(현황조사서만 확인) · <span class="warnN">미조회</span>: 명세서 작성 전이거나 아직 조회 안 함</div>
+  <div class="count"><span id="count"></span> · <span class="legend"><i></i>임차인 인수위험</span> · <span class="legend"><i class="r2"></i>기타 인수권리 (토지별도등기·유치권 등)</span> · <span class="warnN">미검증</span>: 명세서 작성 전(현황조사서만 확인) · <span class="warnN">미조회</span>: 명세서 작성 전이거나 아직 조회 안 함<span id="shopNote"></span></div>
   <div class="wrap"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
 </main>
 <script>
@@ -1401,6 +1487,8 @@ const COLS = [
   { key: "flRent", label: "1층환산 평당", n: true, onlyCommercial: true },
   // 같은 동 전월세 실거래 중앙값(보증금 0 기준)과 거래 건수. 순위에는 쓰지 않는다
   { key: "mkt", label: "월세 시세", n: true, onlyResidential: true },
+  // 필요월세가 부동산원 상권 평균보다 몇 % 높은지·낮은지. 참고값이라 충족·미달을 붙이지 않고 색도 넣지 않는다
+  { key: "shop", label: "상권 참고", n: true, onlyCommercial: true },
   { key: "failed", label: "유찰", n: true },
   { key: "deadline", label: "입찰·매각일", text: true },
   { key: "verdict", label: "판정", text: true },
@@ -1434,6 +1522,9 @@ function renderHead() {
   ]).join("");
   $("mobileSort").value = `${state.sortKey}:${state.dir}`;
 }
+
+// 인수보증금: 확인된 '없음' 만 흐리게, 금액이 있거나 모르면 눈에 띄게 (0 으로 보이면 안 된다)
+const shopDep = (it) => `<span class="mk ${it.shopDepOk ? "" : "warnN"}">${esc(it.shopDep)}</span>`;
 
 function cell(c, it) {
   const k = `<span class="k">${esc(c.label)}</span>`;
@@ -1470,6 +1561,13 @@ function cell(c, it) {
         (it.mktCash ? `<span class="mk warnN">월세 현금만으로는 미달</span>` : "") +
         `</td>`
       : `<td class="n">${k}-</td>`;
+    case "shop": return it.shop != null
+      ? `<td class="n">${k}${esc(it.shopName)} 평균보다<span class="mkv">${esc(it.shopT)}</span>` +
+        `<span class="mk warnN">__NO_DEPOSIT__</span>` + shopDep(it) +
+        (it.shopEst ? `<span class="mk warnN">면적 추정</span>` : "") + `</td>`
+      : it.shopNone
+        ? `<td class="n">${k}<span class="soft">${esc(it.shopNone)}</span>` + (it.shopName ? `<span class="mk">${esc(it.shopName)} 상권</span>` : "") + shopDep(it) + `</td>`
+        : `<td class="n">${k}-</td>`;
     case "failed": return `<td class="n">${k}<span class="${it.failed >= 3 ? "warnN" : ""}">${it.failed}회</span></td>`;
     case "deadline": return `<td>${k}${esc(it.deadline || "-")}</td>`;
     case "verdict": return it.verdict ? `<td>${k}${esc(it.verdict)}</td>` : `<td class="hideM">-</td>`;
@@ -1502,6 +1600,8 @@ function renderBody() {
   ).sort(compare);
   // 계산 보류(면적확인·층 정보 없음 등)는 정렬과 상관없이 맨 아래 따로 둔다. 순위에 섞이면 가짜 1위가 된다.
   const ranked = rows.filter((it) => !it.hold), held = rows.filter((it) => it.hold);
+  $("shopNote").textContent = sec.slug === "commercial" && DATA.shopSource
+    ? ` · 상권 참고: 필요월세를 그 상권의 평균 임대료와 견준 값(인수보증금 미포함). 시세 판정이 아니며 순위에 쓰지 않음 (출처: ${DATA.shopSource})` : "";
   const tn = rows.filter((it) => it.riskTenant).length, rn = rows.filter((it) => it.riskRights).length;
   $("count").textContent = `${ranked.length}건 표시 (임차인 인수 ${tn}건 · 기타 인수권리 ${rn}건)` +
     (held.length ? ` · 계산 보류 ${held.length}건 (맨 아래)` : "");
